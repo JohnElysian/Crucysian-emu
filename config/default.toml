@@ -1,0 +1,260 @@
+[server]
+# The game always listens on this computer only; any other address is refused.
+listen = "127.0.0.1:26000"
+# On: other PCs on your own network can play here too. Each one opens the LAN client
+# setup, which finds this server by itself. Off: only this PC. Setup offers the choice
+# and writes it to local.toml. It cannot be on together with development mode.
+lan = false
+# Most players connected at once. It sets the connection limit and the size of every
+# per-session registry (chat, bound objects, logins, replies in flight), and every
+# limit below that says "0 = max_sessions". There is no upper bound in the code.
+max_sessions = 10000
+
+[runtime]
+database = "runtime/crucysian.sqlite"
+simulation_workers = 4
+# Reserved for the space runtime; the current docked runtime does not apply it.
+# This is the Destiny frame interval in simulation time, not an interval for all
+# server work. Incoming requests and due timers run between those physics frames.
+# A separate fixed 100 ms solar-system cadence is not established by CCP evidence.
+tick_millis = 1000
+idle_system_seconds = 300
+
+[client]
+path = "../Client"
+# NPC portraits live here. Run tools\NpcPortraits\Get NPC Portraits.bat to fetch
+# them once; normal server/client operation never downloads from CCP.
+# Modern portrait art is a cosmetic seed, not proof of historical appearance.
+# Changes to cached files require a restart. No other project is needed.
+npc_portraits = "runtime/npc-portraits"
+
+[tools]
+listen = "127.0.0.1:26001"
+
+[development]
+# Off: real accounts. A new username's first login creates the account with that
+# password; after that only that password opens it (stored as a peppered Argon2id
+# hash; the pepper file sits beside the database and never inside it). Game masters
+# are the accounts given GM roles. Game time is enforced.
+# On: development logins for a private test universe. Any nonempty username creates
+# an account, any password opens it, and every player is a full GM. Only your own
+# computer may connect (LAN must be off), and game time is not enforced.
+dev_mode = false
+
+# New development characters start at Jita IV - Moon 4 - Caldari Navy Assembly Plant.
+# With dev_mode = false, new characters use their selected school's station.
+starting_station_id = 60003760
+
+# New development accounts receive this many days of paid time once at creation.
+# 3650 days is ten 365-day years. Logging in never resets or extends paid time.
+paid_days = 3650
+
+[subscriptions]
+# Crucible's paid/trial rules and real expiry dates (game time) apply in normal
+# operation and not in development mode. Uncomment to choose explicitly: true
+# enforces game time even in development mode, false never enforces it.
+# This is local game time; there are no real payments or CCP billing calls.
+# enforce_crucible_rules = true
+
+# Trial time for normal accounts created by the local account-creation tool.
+# Changing this value never changes accounts that already exist.
+normal_trial_days = 14
+
+[accounts]
+# On: while no account holds game master roles, the first account to log in gets
+# them. This is how the owner of a new universe becomes its game master; once any
+# account is a GM it changes nothing. Setup asks about it (and writes local.toml).
+# Development mode makes every player a GM whatever this says.
+first_login_game_master = false
+
+[market]
+seed = "npc"
+auto_replenish = false
+
+[catalogs]
+# Reviewed Crucible data loaded at every start. Each file is checked against this
+# client (and its own capture receipt) before use; a missing or mismatched file stops
+# the start and says why. Remove a line to run without that part of the game.
+character_creation = "runtime/catalogs/character-creation.json"
+faction_standings = "runtime/catalogs/faction-standings.json"
+npc_divisions = "runtime/catalogs/npc-divisions.json"
+career_agents = "runtime/catalogs/career-agents.json"
+faction_warfare = "runtime/catalogs/faction-warfare.json"
+epic_arcs = "runtime/catalogs/epic-arcs.json"
+agent_locations = "runtime/catalogs/agent-locations.json"
+certificates = "runtime/catalogs/certificates.json"
+# Starting insurance prices and the record of where they came from.
+insurance_prices = "runtime/catalogs/esi-insurance-20261103T143617765622Z.json"
+insurance_receipt = "runtime/catalogs/esi-insurance-20261103T143617765622Z.receipt.json"
+# Where each station type releases undocking ships (reviewed Crucible station types).
+# Without it the game stays docked: nobody can undock.
+station_undock = "runtime/catalogs/station-undock.json"
+market = "runtime/catalogs/market.json"
+
+[station_reports]
+# Station screens show activity from this many recent days.
+recent_days = 7
+# Maximum number of stories in each report.
+max_items = 100
+
+[station_offices]
+# Office spaces offered by each NPC station in this universe.
+npc_capacity = 24
+
+[limits]
+# Every capacity limit the server applies is here, and only here. A 0 means "work it
+# out": from server.max_sessions or from this computer's core count, so raising the
+# player cap raises everything sized by it. (Constants left in the code are
+# Crucible's own rules, such as a 37-character name or a 256-character chat line,
+# and bounds on reading the client's own data files.)
+
+# --- Logging in ---
+# Connections still logging in or asking for their queue position, on top of the
+# players admitted. 0 = a quarter of max_sessions.
+login_connections = 0
+# Connections Windows holds before the server accepts them (a call to arms brings
+# them all at once, and each login opens two). 0 = twice max_sessions. Windows
+# honours up to 65535.
+listen_backlog = 0
+# How long one login may take, its password check included, and how long the
+# server waits for each login packet.
+handshake_seconds = 45
+handshake_idle_seconds = 10
+handshake_packet_bytes = 65536
+# Queue-position checks one connection may make, and for how long.
+queue_rounds = 8
+queue_status_seconds = 1200
+# "Server full" or "shutting down" notices being written at once.
+refusals_in_flight = 64
+# Password checks (Argon2id) at once; 0 = one per core. Waiting checks; 0 = max_sessions.
+password_workers = 0
+password_queue = 0
+
+# --- A player's session ---
+# Largest request a client may send, and how long the server waits on a client:
+# for a request to arrive in full, and for it to take in what is sent. A call to
+# arms into one station sends every pilot's arrival to every pilot in station and
+# Local (10,000 pilots: about 200 million notices), so the server and clients are
+# busy for minutes; a pilot is not dropped for waiting through that.
+session_request_bytes = 2097152
+session_idle_seconds = 30
+session_frame_seconds = 60
+session_write_seconds = 120
+# How long one call may take (queued behind that same storm) before the session is
+# given up.
+call_seconds = 120
+# Notifications already waiting for a client go out together in one socket write:
+# at most this many, and this many bytes.
+notice_batch = 256
+notice_batch_bytes = 262144
+
+# --- Work behind the calls ---
+# Blocking jobs running at once (most wait on the database), and jobs that may wait
+# their turn per running job. A full line refuses; a busy one only waits.
+blocking_jobs = 512
+# Operating-system threads for blocking work in all (readers, jobs, heavy jobs).
+blocking_threads = 1024
+blocking_waiting_per_job = 256
+# CPU-heavy jobs (encrypting a very large reply) at once. 0 = half the cores.
+heavy_jobs = 0
+# Database reader connections (0 = two per core), writes waiting for the writer,
+# and prepared statements each connection keeps.
+storage_readers = 0
+writer_queue = 1024
+statement_cache = 4096
+
+# --- What the server sends to players ---
+# Messages waiting for one session. Station and channel broadcasts do not count:
+# they wait once, in their shared ordered feeds, however many receive them.
+session_messages = 4096
+session_bytes = 8388608
+# Everything waiting to be written, across all sessions.
+output_budget_bytes = 4294967296
+# Messages in one queued (not fed) batch: its recipients times its events.
+broadcast_messages = 65536
+# Calls the server makes to clients (chat invitations): at once, per session, size.
+client_calls = 256
+client_calls_per_session = 4
+client_call_bytes = 32768
+# Events a station or channel feed keeps for members not yet sent them, and how
+# often (in appends) it forgets what every member has been sent.
+feed_backlog = 4000000
+feed_trim_interval = 1024
+
+# --- Sizes on the wire ---
+# What a client may send (bytes are session_request_bytes).
+request_nodes = 65536
+request_depth = 32
+request_items = 16384
+request_shared = 65536
+# What one reply may hold: a full station's guests, a crowded channel's members,
+# tens of thousands of item stacks.
+reply_bytes = 33554432
+reply_nodes = 4194304
+reply_depth = 32
+reply_items = 1048576
+reply_shared = 4194304
+
+# --- Crowds ---
+# Pilots docked in one station; members of one Local, constellation, region or
+# corporation channel. 0 = max_sessions.
+station_guests = 0
+channel_members = 0
+# Members of one player-made channel (Crucible allows 50).
+player_channel_members = 50
+# Live chat channels (0 = three per session, at least 256), per pilot, and lines of
+# history each keeps.
+chat_channels = 0
+chat_channels_per_session = 16
+chat_history = 100
+# Chat lines a pilot may send at once, then per second.
+chat_rate_burst = 8
+chat_messages_per_second = 2.0
+# Members (players and NPCs) of one corporation's roster.
+corporation_members = 100000
+# Pilots published to clients at once, pilots whose ship attributes stay prepared,
+# pilots training skills whose updates are tracked. 0 = max_sessions.
+character_publications = 0
+dogma_pilots = 0
+skill_update_pilots = 0
+# Bound service objects (inventories, corp offices, registries a client binds) for
+# all sessions together (0 = 64 x max_sessions), and for one session.
+bound_objects = 0
+bound_objects_per_session = 64
+# Pilots whose items stay in memory ready to send. A pilot's items are read the
+# first time they are needed, so startup never reads the whole universe; the least
+# recently read are dropped first. 0 = twice max_sessions.
+item_owners = 0
+# Items one container (hangar, ship, can) lists in one reply.
+container_items = 10000
+# Space: commands one solar system holds waiting (moves, undocks, docks) and ships
+# it holds besides its fixed celestials and stations (0 = max_sessions for both),
+# and how many seconds an empty system stays loaded.
+space_commands = 0
+space_ships = 0
+space_idle_seconds = 300
+# The most dummy targets one GM /dummy command places (they count as ships above).
+space_dummies = 20
+# Jetcans, player wrecks and corpses one solar system shows at once. A jettison beyond
+# it is refused until some expire or are emptied; a loss still leaves its wreck and corpse.
+space_containers = 5000
+# Most NPCs per GM spawn and per solar system. Fixed gate sentries have their own budget.
+npc_spawn_max = 2000
+npc_max_per_system = 2000
+# Gate sentry range in metres and CONCORD landing delays for 0.5 through 1.0 security.
+sentry_engage_range_m = 150000.0
+concord_response_delay_seconds = [19, 14, 10, 7, 6, 6]
+# Seconds a completed CONCORD response holds position, and maximum waves per GM command.
+concord_hold_seconds = 120
+wave_max = 10
+# Sessions waiting for the same bulk data to load (0 = max_sessions), how much bulk
+# data may be decoded at once, sources kept loaded, and how long one stays.
+bulk_waiters = 0
+bulk_decode_bytes = 134217728
+bulk_cached_sources = 2
+bulk_expiry_seconds = 120
+
+# --- The web service the client uses (news, portraits) ---
+web_connections = 1024
+portrait_cache_entries = 64
+portrait_cache_bytes = 8388608

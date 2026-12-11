@@ -1,0 +1,36 @@
+[package]
+name = "crucysian-client-logs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+fixture = []
+
+[dependencies]
+serde_json = "1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[[bin]]
+name = "ClientLogs"
+path = "src/main.rs"
+
+[[bin]]
+name = "ClientLogsListener"
+path = "src/listener.rs"
+
+[[bin]]
+name = "OwnedLogProducer"
+path = "src/fixture_producer.rs"
+required-features = ["fixture"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[[bin]]
+name = "ClientLogsFollow"
+path = "src/follow.rs"

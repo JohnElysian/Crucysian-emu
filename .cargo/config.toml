@@ -1,0 +1,9 @@
+# Build settings for every crate in this workspace (Start.bat builds through it).
+
+[env]
+# The bundled SQLite counts every allocation by default, under one global lock
+# taken on every thread. With many reader threads that lock serialized them: in
+# the 1,000-pilot login storm (storage login_storm test) a skill read took 3.3 ms
+# at 8 logins at once and 32 ms at 48, though each is about 0.4 ms alone. The
+# server never reads SQLite's memory statistics, so they are switched off.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

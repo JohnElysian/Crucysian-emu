@@ -1,0 +1,19 @@
+[package]
+name = "crucysian-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crucysian-protocol = { path = "../protocol" }
+anyhow.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

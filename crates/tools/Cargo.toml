@@ -1,0 +1,29 @@
+[package]
+name = "crucysian-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "crucysian-tools"
+
+[[bin]]
+name = "gps_probe"
+path = "src/bin/gps_probe.rs"
+
+[dependencies]
+crucysian-cache = { path = "../cache" }
+crucysian-domain = { path = "../domain" }
+crucysian-protocol = { path = "../protocol" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+getrandom = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,8 @@
+{
+    "target_python_dll_sha256":  "eaf0139f535c867bb2c7c894ad28af2cc725e550b6f4cac6cf39081ba7c4eb88",
+    "settings_source_sha256":  "c8eba10ecfc38952daa817b79226f02885f8f15e94c431be3990698f75b769da",
+    "settings_code_sha256":  "465091f32d1b96e99f9dcca84d6ba0355d788a2977ab18c2ee87c81d7e177091",
+    "settings_code_bytes":  219,
+    "marshal_version":  2,
+    "compiler_kind":  "owned-target-Python-2.7.1-x86-build-only"
+}

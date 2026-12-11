@@ -1,0 +1,9 @@
+{
+  "target_python_dll_sha256": "eaf0139f535c867bb2c7c894ad28af2cc725e550b6f4cac6cf39081ba7c4eb88",
+  "bootstrap_source_sha256": "7c2c6ae868f10f7e18fc4f25f0fbcc898a15ffae78aa8b7c5209d228eb16d1ff",
+  "insider_source_sha256": "647f08ec70c42f846fb748dcd67e63573e3bf2beca1b5e260e0e3c60602b6937",
+  "loader_sha256": "7f0dd5b5e8cdb9ce7883344aeb5e2d4fa45a3de4fa3fc18f610eb25ade8b8a4c",
+  "loader_bytes": 16712,
+  "marshal_version": 2,
+  "compiler_kind": "owned-target-Python-2.7.1-x86-build-only"
+}

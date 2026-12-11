@@ -1,0 +1,17 @@
+[package]
+name = "crucysian-simulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crucysian-domain = { path = "../domain" }
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "recharge"
+harness = false

@@ -1,0 +1,48 @@
+[package]
+name = "crucysian-client-logs-viewer"
+version = "1.0.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+description = "Crucysian Client Logs: native live viewer (GPU rendered)."
+
+# Separate from the collector package so its pinned binaries never rebuild.
+[workspace]
+
+[lib]
+name = "logui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ClientLogsViewer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "=0.36.1", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
+raw-window-handle = "0.6.2"
+serde_json = "1"
+sha2 = "0.11.0"
+bytemuck = { version = "1.24", features = ["derive"] }
+miniz_oxide = "0.8.9"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+# Small portable binary; panic reports still carry their file and line.
+debug = false
+strip = true

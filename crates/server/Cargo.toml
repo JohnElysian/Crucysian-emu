@@ -1,0 +1,52 @@
+[package]
+name = "crucysian-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+market-common = { path = "../../externalservices/market-server/crates/market-common" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+flate2 = "1"
+sha2.workspace = true
+md-5 = "0.10"
+tokio.workspace = true
+# The listener is made through socket2: tokio turns a Windows SOMAXCONN_HINT backlog
+# into plain SOMAXCONN, which client editions cap at 200.
+socket2 = "0.6"
+hyper = { version = "1.12", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+image = { version = "0.25.10", default-features = false, features = ["dds", "jpeg", "png"] }
+rusqlite.workspace = true
+terminal_size = "0.4"
+rsa = "0.9"
+sha1 = { version = "0.10", features = ["oid"] }
+des = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+zeroize = { version = "1", features = ["derive"] }
+crucysian-cache = { path = "../cache" }
+crucysian-protocol = { path = "../protocol" }
+crucysian-storage = { path = "../storage" }
+crucysian-tools = { path = "../tools" }
+crucysian-domain = { path = "../domain" }
+crucysian-lan = { path = "../lan" }
+crucysian-simulation = { path = "../simulation" }
+tempfile = "3"
+
+[features]
+# Tests that build their own static publication as a fixture.
+publish = ["crucysian-storage/publish"]
+
+[dev-dependencies]
+crucysian-storage = { path = "../storage", features = ["test-support"] }
+sha2.workspace = true
+
+[lints]
+workspace = true

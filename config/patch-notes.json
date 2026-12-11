@@ -1,0 +1,203 @@
+{
+  "entries": [
+    {
+      "date": "11 December 2026",
+      "title": "New Eden fights back",
+      "summary": "Pirates carry loot, the law chases you, and losing a ship finally means something.",
+      "sections": [
+        {
+          "heading": "The law",
+          "changes": [
+            "**CONCORD** hunts criminals anywhere in the system, and crimes cost **security status**.",
+            "**Police** and **navies** come after pilots their faction does not want in its space.",
+            "**Customs** searches ships at high-security gates. Hand over the contraband, or run.",
+            "Station guns fire on criminals, and war enemies may fight freely."
+          ]
+        },
+        {
+          "heading": "Fighting",
+          "changes": [
+            "Overheat your modules, and mend them with **nanite repair paste**.",
+            "Cloaks, smartbombs, nosferatus, remote repairers, tractor beams, salvagers and scanners work.",
+            "Pirates repair themselves, jam you, and leave **loot** in their wrecks."
+          ]
+        },
+        {
+          "heading": "Losing a ship",
+          "changes": ["Insurance pays out, and kills make **killmails** and kill rights."]
+        },
+        {
+          "heading": "Getting around",
+          "changes": ["**Autopilot** flies you there, and you can warp to your bookmarks.", "Market orders can be changed and cancelled."]
+        }
+      ]
+    },
+    {
+      "date": "9 November 2026",
+      "title": "Station searches, refined",
+      "summary": "Wallet searches show eligible pilots and corporations, and alliance searches keep their own results.",
+      "sections": [
+        {"heading": "Search", "changes": ["The wallet recipient picker lists characters and player corporations.", "Alliance searches use their full result allowance for alliances."]},
+        {"heading": "Character selection", "changes": ["Preparing large skill sets reuses more verified data and avoids repeated attribute-list sorting."]}
+      ]
+    },
+    {
+      "date": "9 November 2026",
+      "title": "New Eden, closer to home",
+      "summary": "Career-agent portraits now live with your server. Crucysian no longer needs another project's image folder.",
+      "sections": [
+        {"heading": "Portraits", "changes": ["Prepare NPC portraits from the Tools menu. Downloads resume and normal play stays entirely local."]},
+        {"heading": "Under the hood", "changes": ["Skill reads and ship attribute replies reuse more work while preserving state checks and notification order."]}
+      ]
+    },
+    {
+      "date": "9 November 2026",
+      "title": "The Scope is back on air",
+      "summary": "The big screen in your **Captain's Quarters** shows New Eden's news again, and the in-game browser opens on **The Scope**.",
+      "sections": [
+        {
+          "heading": "News",
+          "changes": [
+            "The Captain's Quarters holoscreen scrolls the latest stories from **The Scope**; click one to read it in the browser.",
+            "The in-game browser's home page lists every story, newest first.",
+            "Server owners write the stories as plain text files in `config/cqnews`, and changes show up within seconds."
+          ]
+        },
+        {
+          "heading": "Skills",
+          "changes": [
+            "The **neural remap** window now opens with your current attributes, and a remap speeds up your training at once.",
+            "Granting a skill no longer clears your **skill queue**."
+          ]
+        },
+        {
+          "heading": "Speed",
+          "changes": [
+            "Saving after a quiet moment no longer waits for the disk: most actions answer in about a millisecond.",
+            "Every database statement is prepared once and reused, so character creation and skill changes are much faster."
+          ]
+        }
+      ]
+    },
+    {
+      "date": "8 November 2026",
+      "title": "Every language, real accounts, one server",
+      "summary": "Names, chat and everything you type now work in **any language**: Cyrillic such as *Русский*, accented letters such as *é* and *ö*, Asian scripts and emoji.",
+      "sections": [
+        {
+          "heading": "Every language",
+          "changes": [
+            "**Character names** may be written in any script, such as *Иван Петров*. A name keeps to one alphabet, so nobody can pass for you with look-alike letters.",
+            "Names are the same in **any letter case**: *Иван* and *иван* are one pilot, and so are corporation names, tickers and alliance names.",
+            "**Search** finds pilots, corporations and alliances whatever case or script you type.",
+            "Accented text from older parts of the game now arrives **intact**, and long Cyrillic or Chinese text gets the same room as English."
+          ]
+        },
+        {
+          "heading": "Accounts",
+          "changes": [
+            "Your **first login creates your account** with that password; after that, only that password opens it.",
+            "Passwords are stored as **peppered Argon2id** hashes, never as text.",
+            "Your username works in any letter case: *Pilot* and *pilot* are one account. New usernames use Latin letters, digits and common punctuation, which is all the game client can send; your **character names** may use any language.",
+            "**Game time** is counted for every account."
+          ]
+        },
+        {
+          "heading": "One server",
+          "changes": [
+            "**Start.bat** runs the one Crucysian server with the whole game, with nothing extra to set up.",
+            "A new universe sets itself up on its first start."
+          ]
+        }
+      ]
+    },
+    {
+      "date": "7 November 2026",
+      "title": "Logins done properly, and a faster server",
+      "summary": "Start the game with **Play.bat**: these notes, the news and the login message now come from your own Crucysian server.",
+      "sections": [
+        {
+          "heading": "Logging in",
+          "changes": [
+            "**One login per account.** Logging in on another client takes over, and the first client is disconnected, *just as on Tranquility*.",
+            "The login screen now says **exactly why** a connection failed: a wrong username or password, no game time left, a banned or inactive account, a full server, or an incompatible client.",
+            "Banned or deactivated while playing? You are **told first**, then disconnected 15 seconds later.",
+            "When your game time runs out during play, the session ends with the game's own message."
+          ]
+        },
+        {
+          "heading": "Game masters",
+          "changes": [
+            "`/ban <account> [reason]` and `/deactivate <account> [reason]` lock an account and close its sessions.",
+            "`/unban <account>` and `/activate <account>` restore it."
+          ]
+        },
+        {
+          "heading": "Speed",
+          "changes": [
+            "The **skill sheet**, **skill queue** and **fitting** open faster.",
+            "Skills in training no longer cost the server work every time you look at them.",
+            "Chat and notifications to many pilots are prepared **once for everyone**.",
+            "Saving no longer waits for the disk."
+          ]
+        }
+      ]
+    },
+    {
+      "date": "6 November 2026",
+      "title": "Corporations, contracts and station life",
+      "changes": [
+        "**Corporation votes** now close on time by themselves, and closed votes show each option's share.",
+        "**Alliance applications** take effect on schedule, and member lists update in place.",
+        "**Public contracts** appear in contract search, and their fees match the confirmation page.",
+        "**Direct trades** complete whatever order the items were offered in.",
+        "Preparing to quit a corporation now lists the roles you still hold.",
+        "**Petitions**, **agent conversations** and the star map's incursion and statistics views now work.",
+        "**Jump clones** can be installed in any station, and PLEX and Aurum tokens convert from any hangar.",
+        "Offices rent faster, and ships bought from loyalty point stores can be assembled and boarded."
+      ]
+    },
+    {
+      "date": "5 November 2026",
+      "title": "Corporations arrive",
+      "changes": [
+        "**Found or join a corporation**, manage roles, titles, shares, bulletins and recruitment adverts.",
+        "Form **alliances**, declare **wars**, enlist in **militias** and award **medals**.",
+        "**Trade** directly with other pilots, create **contracts** and rent corporation **offices**.",
+        "Large hangars and asset lists open faster.",
+        "Change your look and portrait in station. *Market, fitting, industry, fleets and space come later.*"
+      ]
+    },
+    {
+      "date": "4 November 2026",
+      "title": "Life inside the station",
+      "changes": [
+        "Added cargo moves, stack handling and Personal Assets views.",
+        "Expanded ship assembly, boarding, repackaging and capsule handling.",
+        "Added private notepad storage, PLEX and Aurum-token conversion.",
+        "Expanded station tools, owner and location searches, and local Militia news.",
+        "Updated the animated server console and prepared faster inventory reads."
+      ]
+    },
+    {
+      "date": "3 November 2026",
+      "title": "Docked systems update",
+      "changes": [
+        "Patch notes now load from the server's local configuration file.",
+        "Corrected skill queue and ship issuance handling during ordered state updates.",
+        "Added personal ship insurance, premium wallet entries and contract lifecycle handling.",
+        "Added /gmweapons for unpublished equipment and charges."
+      ]
+    },
+    {
+      "date": "3 November 2026",
+      "title": "Recent development updates",
+      "changes": [
+        "Improved docked transfers while skill training is active.",
+        "Fixed skill queue handling for native client level values.",
+        "Improved mail composition and delivery, including startup notifications.",
+        "Fixed chat roster refresh when pilots join."
+      ]
+    }
+  ]
+}

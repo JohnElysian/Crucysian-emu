@@ -1,0 +1,32 @@
+[package]
+name = "crucysian-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+market-common = { path = "../../externalservices/market-server/crates/market-common" }
+crucysian-domain = { path = "../domain" }
+crucysian-simulation = { path = "../simulation" }
+argon2 = "0.5"
+getrandom = "0.3"
+fs2 = "0.4"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize = "1"
+
+[features]
+# Writer-side SQL for other crates' tests. Never enabled in a server build.
+test-support = []
+# Writes a new static publication. Only the universe builder enables it.
+publish = []
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

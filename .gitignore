@@ -1,0 +1,24 @@
+/target/
+/runtime/
+# A client Setup downloads for the player, and its unfinished unpack.
+/Client/
+/Client.partial/
+# What Setup makes for the other PCs when LAN is on.
+/ClientSETUP/
+/_local/
+# Working notes, evidence and agent instructions stay on this machine.
+/docs/
+/AGENTS.md
+/handover.md
+/handover.txt
+/config/local.toml
+/config/crypto/
+/config/crypto.pending/
+/config/client-setup/
+/tools/ClientLogs/target/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.dmp
+*.log
+__pycache__/

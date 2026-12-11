@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "externalservices/market-server", "tools/market-seed"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+authors = ["JohnElysian"]
+license = "LicenseRef-Crucysian-1.0"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup", "hooks", "trace", "functions", "fallible_uint"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# Keep local debug/test builds from accumulating large incremental state.
+# Dependency artifacts are still reused; release settings are unchanged.
+# Line tables keep backtraces readable. Full debug info made each test binary
+# over 300 MB, and every code change leaves another one behind.
+[profile.dev]
+incremental = false
+debug = "line-tables-only"
+
+# Optimise third-party code (SQLite, crypto, tokio) in debug and test builds. Our own
+# crates stay unoptimised so they still compile quickly; database-heavy tests were
+# spending minutes inside an unoptimised SQLite.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.bench]
+inherits = "release"
+debug = 1
