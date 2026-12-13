@@ -21,13 +21,13 @@ pub use transition::{
 pub(super) fn map_pending_fence(error: Error) -> Error {
     match error {
         Error::Sql(rusqlite::Error::SqliteFailure(code, Some(message)))
-            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+            if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
                 && message == "dogma transition pending" =>
         {
             Error::PendingDogmaTransition
         }
         Error::Sql(rusqlite::Error::SqliteFailure(code, Some(message)))
-            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+            if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
                 && message == "character publication is active" =>
         {
             Error::PublicationBusy

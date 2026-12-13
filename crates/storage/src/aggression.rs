@@ -20,7 +20,7 @@ pub struct PilotLaw {
     pub security: f64,
     pub aggression: Vec<Aggression>,
     /// The pilots they may kill.
-    pub kill_rights: Vec<u64>,
+    pub kill_rights: Vec<super::killrights::KillRight>,
     pub standings: super::standings::EmpireStandings,
 }
 

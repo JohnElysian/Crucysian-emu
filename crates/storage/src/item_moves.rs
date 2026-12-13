@@ -238,6 +238,28 @@ pub(crate) fn unit_volume(type_id: i64, group: i64, category: i64, singleton: i6
     }
 }
 
+/// Courier wraps occupy the volume of their contents (360229, 00682:314).
+pub(crate) fn item_unit_volume(
+    tx: &Transaction<'_>,
+    item: i64,
+    type_id: i64,
+    group: i64,
+    category: i64,
+    singleton: i64,
+    volume: f64,
+) -> rusqlite::Result<f64> {
+    if type_id == PLASTIC_WRAP_TYPE {
+        let recorded = tx
+            .prepare_cached("SELECT volume FROM player_contracts WHERE crate_id=?1")?
+            .query_row([item], |r| r.get(0))
+            .optional()?;
+        if let Some(recorded) = recorded {
+            return Ok(recorded);
+        }
+    }
+    Ok(unit_volume(type_id, group, category, singleton, volume))
+}
+
 struct Stack {
     type_id: i64,
     owner: i64,
@@ -251,15 +273,6 @@ struct Stack {
     capacity: f64,
 }
 impl Stack {
-    fn unit_volume(&self) -> f64 {
-        unit_volume(
-            self.type_id,
-            self.group,
-            self.category,
-            self.singleton,
-            self.volume,
-        )
-    }
     fn is_container_group(&self) -> bool {
         CONTAINER_GROUPS.contains(&self.group)
     }
@@ -286,16 +299,17 @@ fn read_stack(tx: &Transaction<'_>, item: i64) -> Result<Stack> {
              WHERE i.id=?1 AND NOT EXISTS(SELECT 1 FROM inventory_item_tombstones x WHERE x.item_id=i.id) AND NOT EXISTS(SELECT 1 FROM item_destructions d WHERE d.item_id=i.id)",
         )?
         .query_row([item], |r| {
+            let (type_id, singleton, group, category) = (r.get(0)?, r.get(5)?, r.get(6)?, r.get(7)?);
             Ok(Stack {
-                type_id: r.get(0)?,
+                type_id,
                 owner: r.get(1)?,
                 location: r.get(2)?,
                 quantity: r.get(3)?,
                 flag: r.get(4)?,
-                singleton: r.get(5)?,
-                group: r.get(6)?,
-                category: r.get(7)?,
-                volume: r.get(8)?,
+                singleton,
+                group,
+                category,
+                volume: item_unit_volume(tx, item, type_id, group, category, singleton, r.get(8)?)?,
                 capacity: r.get(9)?,
             })
         })
@@ -699,7 +713,7 @@ fn used_volume(tx: &Transaction<'_>, place: &Place) -> Result<f64> {
 }
 
 pub(crate) fn used_volume_at(tx: &Transaction<'_>, location: i64, flag: i64) -> Result<f64> {
-    let mut statement = tx.prepare_cached("SELECT i.type_id,i.quantity,m.encoded_singleton,t.groupID,g.categoryID,t.volume
+    let mut statement = tx.prepare_cached("SELECT i.type_id,i.quantity,m.encoded_singleton,t.groupID,g.categoryID,t.volume,i.id
          FROM items i JOIN item_metadata m ON m.item_id=i.id
          JOIN static_cache_600004 t ON t.typeID=i.type_id JOIN static_cache_600002 g ON g.groupID=t.groupID
          WHERE i.location_id=?1 AND m.flag_id=?2")?;
@@ -719,7 +733,10 @@ pub(crate) fn used_volume_at(tx: &Transaction<'_>, location: i64, flag: i64) -> 
             r.get(4)?,
             r.get(5)?,
         );
-        Ok(unit_volume(type_id, group, category, singleton, volume) * quantity as f64)
+        Ok(
+            item_unit_volume(tx, r.get(6)?, type_id, group, category, singleton, volume)?
+                * quantity as f64,
+        )
     })?;
     let mut used = 0.0;
     for row in rows {
@@ -828,14 +845,14 @@ fn new_stack(
 }
 /// Whether this pilot may take the stack from where it stands. Anything in an office
 /// needs the role of its division; the rest must be their own, or in a container they
-/// could open anyway. `taking` is false for a merge inside one container, which
-/// takes nothing out of it.
+/// could open anyway. `withdrawal` is how many units leave the source, or
+/// `None` for a merge inside one container.
 fn may_take(
     tx: &Transaction<'_>,
     profile: &CharacterStateSnapshot,
     stack: &Stack,
     item: i64,
-    taking: bool,
+    withdrawal: Option<u64>,
     resources: &mut MoveResources,
     receipt: &mut MoveReceipt,
 ) -> Result<()> {
@@ -849,7 +866,8 @@ fn may_take(
         let ship = id(profile.ship_item_id)?;
         if stack.location != ship && resources.request.reaches(stack.location) {
             let found = resources.standing(tx, id(profile.solar_system_id)?, stack.location)?;
-            let permit = taking.then(|| found.permit(profile.character_id, profile.corporation_id));
+            let permit =
+                withdrawal.map(|_| found.permit(profile.character_id, profile.corporation_id));
             receipt.note_space(stack.location, found.kind, permit);
             return Ok(());
         }
@@ -864,7 +882,15 @@ fn may_take(
     let offices = &mut resources.offices;
     let station = id(station)?;
     if stack.location != station
-        && let Some((container, traders)) = super::trades::withdrawn_from(tx, stack.location, item, character, stack.owner)?
+        && let Some(units) = withdrawal
+        && let Some((container, traders)) = super::trades::withdrawn_from(
+            tx,
+            stack.location,
+            item,
+            character,
+            stack.owner,
+            units == stack.quantity as u64,
+        )?
     {
         let partner = if traders[0] == character { traders[1] } else { traders[0] };
         receipt.peers.push(partner as u64);
@@ -976,7 +1002,8 @@ fn move_stack(
     if stack.location != id(request.source_id)? {
         return Err(changed(tx, false, item, place.location));
     }
-    may_take(tx, profile, &stack, item, true, resources, receipt)?;
+    let units = request.quantity.unwrap_or(stack.quantity as u64);
+    may_take(tx, profile, &stack, item, Some(units), resources, receipt)?;
     if crucysian_domain::flags::is_fitted(stack.flag as u32) {
         return Err(MoveRejection::FittingSlot.into());
     }
@@ -995,10 +1022,7 @@ fn move_stack(
     if place.container == Some(item) {
         return Err(MoveRejection::InsideItself.into());
     }
-    let quantity = match request.quantity {
-        Some(quantity) => i64::try_from(quantity).map_err(|_| changed(tx, false, item, place.location))?,
-        None => stack.quantity,
-    };
+    let quantity = i64::try_from(units).map_err(|_| changed(tx, false, item, place.location))?;
     if quantity <= 0 || quantity > stack.quantity {
         return Err(changed(tx, false, item, place.location));
     }
@@ -1021,7 +1045,7 @@ fn move_stack(
         return Err(MoveRejection::NotOre.into());
     }
     if !same_place {
-        reserve_space(place, used, stack.unit_volume() * quantity as f64)?;
+        reserve_space(place, used, stack.volume * quantity as f64)?;
     }
     if let Some(kind) = place.space {
         receipt.note_space(place.location, kind, None);
@@ -1189,7 +1213,15 @@ fn merge_stack(
         return Err(changed(tx, false, source_id, place.location));
     }
     let taking = source.location != place.location;
-    may_take(tx, profile, &source, source_id, taking, resources, receipt)?;
+    may_take(
+        tx,
+        profile,
+        &source,
+        source_id,
+        taking.then_some(merge.quantity),
+        resources,
+        receipt,
+    )?;
     if crucysian_domain::flags::is_fitted(source.flag as u32) {
         return Err(MoveRejection::FittingSlot.into());
     }
@@ -1217,7 +1249,7 @@ fn merge_stack(
         return Err(changed(tx, true, destination_id, place.location));
     };
     if source.location != place.location || source.flag != place.flag {
-        reserve_space(place, used, source.unit_volume() * quantity as f64)?;
+        reserve_space(place, used, source.volume * quantity as f64)?;
     }
     if let Some(kind) = place.space {
         receipt.note_space(place.location, kind, None);

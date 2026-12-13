@@ -720,7 +720,7 @@ fn flush(core: &Core, mut slot: Slot) -> Result<Flush> {
         };
         let ticket = core
             .next_receipt
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| anyhow::anyhow!("skill receipt identity exhausted"))?;
         let completed = core.completed.clone();
         let running = Arc::clone(&core.running);

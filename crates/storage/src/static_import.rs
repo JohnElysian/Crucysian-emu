@@ -216,7 +216,7 @@ pub(super) fn validate_manifest_with_legacy_receipt(
         generation.update(source.path.as_bytes());
         generation.update(source.sha256.as_bytes());
     }
-    if format!("{:x}", generation.finalize()) != m.generation_sha256 {
+    if base16ct::lower::encode_string(&generation.finalize()) != m.generation_sha256 {
         return Err(Error::Invalid("static source generation digest mismatch"));
     }
     if cache_count != 83 || maps != 1 || cache_set_sha256(cache_names) != EXPECTED_CACHE_SET_SHA256

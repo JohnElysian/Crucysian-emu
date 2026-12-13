@@ -104,7 +104,7 @@ impl TransportObserver {
         if self.sender.try_send(event).is_err() {
             let _ = self
                 .dropped
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     Some(n.saturating_add(1))
                 });
         }
@@ -969,44 +969,11 @@ mod tests {
     use super::*;
     use crate::gps::{GlobalConfig, PasswordMode, UpdateInfo, crypto_hash_bytes};
     use crucysian_protocol::{Limits, Value, decode, encode_frame, resolve_bytes};
-    use rsa::{
-        BigUint, RsaPrivateKey,
-        pkcs8::{EncodePrivateKey, LineEnding},
-    };
-    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::time::sleep;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    fn unhex(s: &str) -> Vec<u8> {
-        s.as_bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|v| u8::from_str_radix(std::str::from_utf8(v).unwrap(), 16).unwrap())
-            .collect()
-    }
+
     fn identity_fixture() -> (Arc<NetworkIdentity>, Vec<u8>) {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../fixtures/cryptoapi-disposable.json")).unwrap();
-        let blob = unhex(fixture["private_blob"].as_str().unwrap());
-        let size = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize / 8;
-        let n = BigUint::from_bytes_le(&blob[20..20 + size]);
-        let e = BigUint::from(u32::from_le_bytes(blob[16..20].try_into().unwrap()));
-        let p = BigUint::from_bytes_le(&blob[20 + size..20 + size + size / 2]);
-        let q = BigUint::from_bytes_le(&blob[20 + size + size / 2..20 + 2 * size]);
-        let d = BigUint::from_bytes_le(&blob[20 + size * 7 / 2..20 + size * 9 / 2]);
-        let key = RsaPrivateKey::from_components(n, e, d, vec![p, q]).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "crucysian-transport-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&path, key.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
-        let identity = Arc::new(NetworkIdentity::load(&path).unwrap());
-        std::fs::remove_file(path).unwrap();
-        (
-            identity,
-            unhex(fixture["session_simpleblob"].as_str().unwrap()),
-        )
+        let (identity, session) = crate::crypto::handshake_fixture();
+        (Arc::new(identity), session)
     }
     fn settings() -> Settings {
         Settings {
@@ -1121,8 +1088,13 @@ mod tests {
             0 => vec![14],
             1 => vec![15, x[0]],
             n => {
-                assert!(n < 255);
-                let mut v = vec![19, n as u8];
+                let mut v = vec![19];
+                if n < 255 {
+                    v.push(n as u8);
+                } else {
+                    v.push(255);
+                    v.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
+                }
                 v.extend_from_slice(x);
                 v
             }

@@ -49,7 +49,10 @@ pub struct MarketGroup(
 impl MarketFacts {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).context("Open Setup.bat to prepare your market catalog")?;
-        ensure!(format!("{:x}", Sha256::digest(&bytes)) == FACTS_SHA256, "Market catalog differs from the reviewed Crucible data");
+        ensure!(
+            base16ct::lower::encode_string(&Sha256::digest(&bytes)) == FACTS_SHA256,
+            "Market catalog differs from the reviewed Crucible data"
+        );
         let facts: Self = serde_json::from_slice(&bytes)?;
         ensure!(facts.build == 360229, "Market catalog is for a different client build");
         Ok(facts)

@@ -141,7 +141,7 @@ impl Storage {
             ));
         }
         if publication.manifest_json.len() > 8 * 1024 * 1024
-            || format!("{:x}", Sha256::digest(publication.manifest_json.as_bytes()))
+            || base16ct::lower::encode_string(&Sha256::digest(publication.manifest_json.as_bytes()))
                 != publication.manifest_sha256
         {
             return Err(Error::Integrity("static manifest digest mismatch".into()));

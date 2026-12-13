@@ -219,7 +219,7 @@ fn mapping_digest(entries: &[(u32, u32)]) -> String {
     for (bloodline, type_id) in entries {
         digest.update(format!("{bloodline}:{type_id}\n").as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    base16ct::lower::encode_string(&digest.finalize())
 }
 
 #[cfg(test)]

@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-futures-util = "0.3"
 market-common = { path = "crates/market-common" }
 crucysian-tools = { path = "../../crates/tools" }
 rusqlite.workspace = true
@@ -15,3 +14,6 @@ serde_json = "1.0"
 tokio.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true

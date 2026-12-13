@@ -101,9 +101,9 @@ pub fn pill_width(painter: &Painter, icon: bool, label: &str) -> f32 {
 }
 
 pub fn pill_button(ui: &Ui, painter: &Painter, rect: Rect, id: &str, icon: Option<char>, label: &str, theme: &Theme, emphasized: bool) -> Response {
-    let response = ui.interact(rect, Id::new(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let response = ui.interact(rect, Id::unique(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let radius = (rect.height() / 2.0) as u8;
-    let lift = ui.ctx().animate_bool_with_time(Id::new((id, "hover")), response.hovered(), 0.15);
+    let lift = ui.ctx().animate_bool_with_time(Id::unique((id, "hover")), response.hovered(), 0.15);
     let fill = if emphasized { mix(alpha(theme.accent, 0.16), alpha(theme.accent, 0.26), lift) } else { mix(alpha(Color32::WHITE, 0.04), alpha(Color32::WHITE, 0.09), lift) };
     // Solid base: stars must not shimmer through controls.
     painter.rect_filled(rect, CornerRadius::same(radius), theme.bg);
@@ -122,8 +122,8 @@ pub fn pill_button(ui: &Ui, painter: &Painter, rect: Rect, id: &str, icon: Optio
 
 pub fn icon_button(ui: &Ui, painter: &Painter, center: Pos2, id: &str, icon: char, theme: &Theme, active: bool, tip: &str) -> Response {
     let rect = Rect::from_center_size(center, vec2(38.0, 38.0));
-    let response = ui.interact(rect, Id::new(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    let lift = ui.ctx().animate_bool_with_time(Id::new((id, "hover")), response.hovered(), 0.15);
+    let response = ui.interact(rect, Id::unique(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let lift = ui.ctx().animate_bool_with_time(Id::unique((id, "hover")), response.hovered(), 0.15);
     painter.circle_filled(center, 19.0, theme.bg);
     painter.circle_filled(center, 19.0, mix(alpha(Color32::WHITE, 0.035), alpha(Color32::WHITE, 0.10), lift));
     painter.circle_stroke(center, 18.5, Stroke::new(1.0, if active { alpha(theme.accent, 0.7) } else { theme.glass_edge }));
@@ -135,9 +135,9 @@ pub fn icon_button(ui: &Ui, painter: &Painter, center: Pos2, id: &str, icon: cha
 pub fn switch(ui: &Ui, painter: &Painter, right_center: Pos2, id: &str, label: &str, on: bool, enabled: bool, theme: &Theme) -> (Response, f32) {
     let label_w = text_width(painter, label, font(fonts::UI, 12.0));
     let rect = Rect::from_min_max(pos2(right_center.x - label_w - 42.0, right_center.y - 11.0), pos2(right_center.x, right_center.y + 11.0));
-    let response = ui.interact(rect, Id::new(id), if enabled { Sense::click() } else { Sense::hover() });
+    let response = ui.interact(rect, Id::unique(id), if enabled { Sense::click() } else { Sense::hover() });
     let response = if enabled { response.on_hover_cursor(CursorIcon::PointingHand) } else { response };
-    let t = ui.ctx().animate_bool_with_time(Id::new((id, "knob")), on, 0.18);
+    let t = ui.ctx().animate_bool_with_time(Id::unique((id, "knob")), on, 0.18);
     let track = Rect::from_min_size(pos2(rect.right() - 30.0, right_center.y - 9.0), vec2(30.0, 18.0));
     let on_fill = if enabled { theme.accent } else { theme.text4 };
     painter.rect_filled(track, CornerRadius::same(9), mix(alpha(Color32::WHITE, 0.12), on_fill, t));
@@ -149,7 +149,7 @@ pub fn switch(ui: &Ui, painter: &Painter, right_center: Pos2, id: &str, label: &
 }
 
 pub fn tooltip(ctx: &egui::Context, at: Pos2, lines: &[(String, Color32)], theme: &Theme) {
-    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("kit-tooltip")));
+    let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("kit-tooltip")));
     let galleys: Vec<_> = lines.iter().map(|(t, c)| painter.layout_no_wrap(t.clone(), font(fonts::UI, 12.0), *c)).collect();
     let width = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 24.0;
     let height = galleys.iter().map(|g| g.size().y + 3.0).sum::<f32>() + 16.0;
@@ -174,9 +174,9 @@ pub fn tooltip(ctx: &egui::Context, at: Pos2, lines: &[(String, Color32)], theme
 
 /// Spotlight-style capsule search field.
 pub fn search_field(ui: &mut Ui, painter: &Painter, rect: Rect, text: &mut String, id: &str, theme: &Theme, focus: &mut bool) -> Response {
-    let field_id = Id::new(id);
+    let field_id = Id::unique(id);
     let focused = ui.ctx().memory(|m| m.has_focus(field_id));
-    let glow = ui.ctx().animate_bool_with_time(Id::new((id, "glow")), focused, 0.2);
+    let glow = ui.ctx().animate_bool_with_time(Id::unique((id, "glow")), focused, 0.2);
     let radius = (rect.height() / 2.0) as u8;
     if glow > 0.0 {
         painter.rect_stroke(rect.expand(3.0), CornerRadius::same(radius + 3), Stroke::new(3.0, alpha(theme.accent, 0.14 * glow)), StrokeKind::Inside);
@@ -207,7 +207,7 @@ pub fn search_field(ui: &mut Ui, painter: &Painter, rect: Rect, text: &mut Strin
         painter.rect_stroke(slot.shrink(1.0), CornerRadius::same(5), Stroke::new(1.0, theme.text4), StrokeKind::Inside);
         painter.text(slot.center(), Align2::CENTER_CENTER, "/", font(fonts::MONO, 11.0), theme.text3);
     } else {
-        let clear = ui.interact(slot, Id::new((id, "clear")), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let clear = ui.interact(slot, Id::unique((id, "clear")), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         painter.circle_filled(slot.center(), 9.0, alpha(Color32::WHITE, if clear.hovered() { 0.2 } else { 0.1 }));
         paint::glyph(painter, slot.center(), glyph::CLOSE, 7.5, theme.text);
         if clear.clicked() {
@@ -229,9 +229,9 @@ impl ClientMenu {
             Some(p) => format!("{} \u{b7} {p}", session.client_label(p).trim_end_matches(".exe")),
             None => "All clients".to_owned(),
         };
-        let response = ui.interact(rect, Id::new("client-menu"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let response = ui.interact(rect, Id::unique("client-menu"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let radius = (rect.height() / 2.0) as u8;
-        let lift = ui.ctx().animate_bool_with_time(Id::new("client-menu-hover"), response.hovered() || self.open, 0.15);
+        let lift = ui.ctx().animate_bool_with_time(Id::unique("client-menu-hover"), response.hovered() || self.open, 0.15);
         painter.rect_filled(rect, CornerRadius::same(radius), theme.bg);
         painter.rect_filled(rect, CornerRadius::same(radius), mix(alpha(Color32::WHITE, 0.045), alpha(Color32::WHITE, 0.09), lift));
         painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(1.0, if pid.is_some() { alpha(theme.accent, 0.6) } else { theme.glass_edge }), StrokeKind::Inside);
@@ -259,7 +259,7 @@ impl ClientMenu {
         let clicked = ui.ctx().input(|i| i.pointer.primary_clicked());
         let mut chosen = None;
         // Its own foreground area, so clicks never fall through to the list.
-        egui::Area::new(Id::new("client-menu-area")).order(Order::Foreground).fixed_pos(menu.min).show(ui.ctx(), |area| {
+        egui::Area::new(Id::unique("client-menu-area")).order(Order::Foreground).fixed_pos(menu.min).show(ui.ctx(), |area| {
             let _ = area.allocate_exact_size(menu.size(), Sense::click());
             let top = area.painter().with_clip_rect(area.ctx().content_rect());
             top.rect_filled(menu.translate(vec2(0.0, 10.0)).expand(4.0), CornerRadius::same(16), alpha(Color32::BLACK, 0.45));
@@ -483,7 +483,7 @@ impl LogList {
         let total = session.rows().len();
         let content = total as f32 * row_h;
         let max_scroll = (content - rect.height()).max(0.0);
-        let response = ui.interact(rect, Id::new("kit-list"), Sense::click());
+        let response = ui.interact(rect, Id::unique("kit-list"), Sense::click());
         if response.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy > 0.0 {
@@ -576,8 +576,8 @@ impl LogList {
         // Overlay scrollbar that appears on hover.
         if max_scroll > 0.0 {
             let track = Rect::from_min_max(pos2(rect.right() - 9.0, rect.top() + 4.0), pos2(rect.right() - 3.0, rect.bottom() - 4.0));
-            let bar = ui.interact(track.expand2(vec2(5.0, 0.0)), Id::new("kit-scroll"), Sense::click_and_drag());
-            let shown = ui.ctx().animate_bool_with_time(Id::new("kit-scroll-shown"), response.hovered() || bar.hovered() || bar.dragged(), 0.25);
+            let bar = ui.interact(track.expand2(vec2(5.0, 0.0)), Id::unique("kit-scroll"), Sense::click_and_drag());
+            let shown = ui.ctx().animate_bool_with_time(Id::unique("kit-scroll-shown"), response.hovered() || bar.hovered() || bar.dragged(), 0.25);
             let thumb_h = (track.height() * rect.height() / content).max(36.0);
             let travel = (track.height() - thumb_h).max(1.0);
             if bar.dragged() {
@@ -600,7 +600,7 @@ impl LogList {
             let label = if held > 0 { format!("Paused  \u{b7}  {} new  \u{b7}  Resume", group_digits(held as u64)) } else { format!("{} newer  \u{b7}  Latest", group_digits(below as u64)) };
             let w = text_width(&clip, &label, font(fonts::UI, 12.5)) + 52.0;
             let pill = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 30.0), vec2(w, 34.0));
-            let r = ui.interact(pill, Id::new("kit-latest"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let r = ui.interact(pill, Id::unique("kit-latest"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             clip.rect_filled(pill.translate(vec2(0.0, 8.0)).expand(3.0), CornerRadius::same(20), alpha(Color32::BLACK, 0.45));
             clip.rect_filled(pill, CornerRadius::same(17), mix(theme.bg, Color32::WHITE, if r.hovered() { 0.12 } else { 0.07 }));
             clip.rect_stroke(pill, CornerRadius::same(17), Stroke::new(1.0, alpha(theme.accent, 0.5)), StrokeKind::Inside);
@@ -647,7 +647,7 @@ impl Drawer {
             self.shown = *selected;
         }
         let duration = if motion { DRAWER_SECONDS } else { 0.0 };
-        let t = ease_out(ui.ctx().animate_bool_with_time(Id::new("kit-drawer"), selected.is_some(), duration));
+        let t = ease_out(ui.ctx().animate_bool_with_time(Id::unique("kit-drawer"), selected.is_some(), duration));
         let Some(index) = self.shown.filter(|&i| (i as usize) < session.store.events.len()) else { return };
         if t <= 0.0 {
             return;
@@ -659,7 +659,7 @@ impl Drawer {
         painter.rect_filled(panel, CornerRadius { nw: 16, sw: 16, ne: 0, se: 0 }, theme.glass);
         painter.rect_filled(panel, CornerRadius { nw: 16, sw: 16, ne: 0, se: 0 }, alpha(theme.bg, 0.94));
         painter.line_segment([panel.left_top() + vec2(0.0, 16.0), panel.left_bottom() - vec2(0.0, 16.0)], Stroke::new(1.0, theme.glass_edge));
-        let block = ui.interact(panel, Id::new("kit-drawer-block"), Sense::click());
+        let block = ui.interact(panel, Id::unique("kit-drawer-block"), Sense::click());
         let _ = block;
 
         let (level, code, unix_ms, pid, channel, kind, records) = {
@@ -679,7 +679,7 @@ impl Drawer {
         caps(painter, pos2(x0 + 16.0, y + 7.0), Align2::LEFT_CENTER, &level.name().to_uppercase(), 10.5, level_color);
         painter.text(pos2(x1 - 40.0, y + 7.0), Align2::RIGHT_CENTER, format!("#{}", group_digits(index as u64 + 1)), font(fonts::MONO, 11.5), theme.text3);
         let close = Rect::from_center_size(pos2(x1 - 8.0, y + 7.0), vec2(28.0, 28.0));
-        let close_r = ui.interact(close, Id::new("kit-drawer-close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let close_r = ui.interact(close, Id::unique("kit-drawer-close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         painter.circle_filled(close.center(), 13.0, alpha(Color32::WHITE, if close_r.hovered() { 0.14 } else { 0.06 }));
         paint::glyph(painter, close.center(), glyph::CLOSE, 9.0, theme.text);
         if close_r.clicked() {
@@ -773,11 +773,11 @@ fn planet(painter: &Painter, center: Pos2, r: f32, color: Color32) {
 /// ringed planet (Event Horizon), with the knob gliding to the active side.
 pub fn view_toggle(ui: &Ui, painter: &Painter, rect: Rect, horizon: bool, theme: &Theme) -> Response {
     let response = ui
-        .interact(rect, Id::new("view-toggle"), Sense::click())
+        .interact(rect, Id::unique("view-toggle"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(if horizon { "Event Horizon view \u{2014} click for Monolith" } else { "Monolith view \u{2014} click for Event Horizon" });
-    let t = ease_out(ui.ctx().animate_bool_with_time(Id::new("view-toggle-knob"), horizon, 0.22));
-    let hover = ui.ctx().animate_bool_with_time(Id::new("view-toggle-hover"), response.hovered(), 0.15);
+    let t = ease_out(ui.ctx().animate_bool_with_time(Id::unique("view-toggle-knob"), horizon, 0.22));
+    let hover = ui.ctx().animate_bool_with_time(Id::unique("view-toggle-hover"), response.hovered(), 0.15);
     let radius = (rect.height() / 2.0) as u8;
     painter.rect_filled(rect, CornerRadius::same(radius), theme.bg);
     painter.rect_filled(rect, CornerRadius::same(radius), mix(alpha(Color32::WHITE, 0.05), alpha(Color32::WHITE, 0.09), hover));

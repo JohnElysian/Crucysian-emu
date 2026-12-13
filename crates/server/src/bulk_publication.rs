@@ -315,7 +315,8 @@ impl BulkTransferLease {
                 bytes += n as u64;
             }
             ensure!(
-                bytes == source.bytes && format!("{:x}", hash.finalize()) == source.sha256,
+                bytes == source.bytes
+                    && base16ct::lower::encode_string(&hash.finalize()) == source.sha256,
                 "native bulk source hash changed"
             );
         }
@@ -643,7 +644,7 @@ fn map_digest(path: &Path, bytes: u64, expected: &str) -> Result<()> {
     ensure!(
         seen == bytes
             && file.metadata()?.len() == bytes
-            && format!("{:x}", digest.finalize()) == expected,
+            && base16ct::lower::encode_string(&digest.finalize()) == expected,
         "map source digest changed"
     );
     Ok(())
@@ -769,7 +770,7 @@ pub(crate) mod tests {
     use std::fs;
 
     fn hash(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        base16ct::lower::encode_string(&Sha256::digest(bytes))
     }
 
     fn native_fixture(value: u8, empty: bool) -> Result<Vec<u8>> {
@@ -862,7 +863,7 @@ pub(crate) mod tests {
             sh.update((s.len() as u64).to_le_bytes());
             sh.update(s);
         }
-        let string_hash = format!("{:x}", sh.finalize());
+        let string_hash = base16ct::lower::encode_string(&sh.finalize());
         let mut sources = vec![json!({"path":"bulkdata/mapbulk.db", "bytes":11,
             "sha256":hash(b"map fixture"), "table":null, "rows":null, "columns":[], "error":null})];
         let mut verified = Vec::new();
@@ -899,7 +900,7 @@ pub(crate) mod tests {
         }
         let manifest = json!({"format_version":1,"build":360229,"complete":true,
             "sqlite_sha256":hash(&fs::read(bundle.join("static.sqlite"))?),
-            "blue_sha256":hash(b"fixture"),"generation_sha256":format!("{:x}",h.finalize()),
+            "blue_sha256":hash(b"fixture"),"generation_sha256":base16ct::lower::encode_string(&h.finalize()),
             "string_table_sha256":string_hash,"mapping_verified":true,"cache_set_verified":true,
             "cache_set_sha256":EXPECTED_CACHE_SET_SHA256,"sources":sources,
             "map_tables":[{"name":"npcStations","rows":1},{"name":"celestials","rows":1}]});
@@ -1069,7 +1070,8 @@ pub(crate) mod tests {
                 digest.update(name.as_bytes());
                 digest.update(source["sha256"].as_str().unwrap().as_bytes());
             }
-            manifest["generation_sha256"] = json!(format!("{:x}", digest.finalize()));
+            manifest["generation_sha256"] =
+                json!(base16ct::lower::encode_string(&digest.finalize()));
             fs::write(
                 bundle.join("static-inventory.json"),
                 serde_json::to_vec(manifest)?,

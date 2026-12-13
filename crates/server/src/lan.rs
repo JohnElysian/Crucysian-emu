@@ -92,9 +92,13 @@ mod tests {
     #[tokio::test]
     async fn a_taken_port_never_stops_a_start_with_lan_off() -> Result<()> {
         use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        use crucysian_domain::compatibility::{ARCHIVE_KEY_BITS, NETWORK_KEY_BITS};
         let keys = tempfile::tempdir()?;
-        for (name, bits) in [("server", 512), ("code-signing", 1024)] {
-            rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits)?.write_pkcs8_pem_file(
+        for (name, bits) in [
+            ("server", NETWORK_KEY_BITS),
+            ("code-signing", ARCHIVE_KEY_BITS),
+        ] {
+            rsa::PrivateKey::new(&mut getrandom::SysRng, bits)?.write_pkcs8_pem_file(
                 keys.path().join(format!("{name}-private-key.pk8.pem")),
                 LineEnding::LF,
             )?;

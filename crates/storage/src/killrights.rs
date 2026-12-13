@@ -3,7 +3,7 @@
 //! Missing universe origin is unknown; migration never initializes emptiness.
 use super::{CharacterStateSnapshot, Error, Result, Storage, characters, id, universe};
 use crucysian_domain::clock::filetime_now;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 
 /// Thirty days, which the client adds to the time of the kill to show when a right
 /// ends (00860:82-83).
@@ -20,6 +20,11 @@ pub struct KillRight {
     pub counterpart_character_id: u64,
     /// The target UI adds 30 days to this event time; this is not expiry time.
     pub issued_filetime: u64,
+}
+impl KillRight {
+    pub fn is_live_at(self, now: u64) -> bool {
+        self.issued_filetime > now.saturating_sub(KILL_RIGHT_LIFETIME)
+    }
 }
 pub struct KillRightsSnapshot {
     pub profile: CharacterStateSnapshot,
@@ -82,13 +87,9 @@ pub(crate) fn spend(tx: &Transaction<'_>, holder: u64, target: u64) -> Result<Op
 }
 
 /// The pilots `holder` may kill.
-pub(crate) fn held(conn: &Connection, holder: i64) -> Result<Vec<u64>> {
+pub(crate) fn held(tx: &Transaction<'_>, holder: i64) -> Result<Vec<KillRight>> {
     let now = filetime_now().map_err(|_| Error::Invalid("kill-right clock"))?;
-    let mut query = conn.prepare_cached(
-        "SELECT target_character_id FROM character_kill_rights WHERE holder_character_id=?1 AND issued_filetime>?2",
-    )?;
-    let rows = query.query_map(params![holder, oldest_live(now)], |row| row.get::<_, i64>(0))?;
-    Ok(rows.map(|row| row.map(|id| id as u64)).collect::<rusqlite::Result<_>>()?)
+    read_direction(tx, holder, true, oldest_live(now))
 }
 
 impl Storage {
@@ -203,7 +204,13 @@ mod tests {
             assert_eq!(grant(&tx, holder, holder, now)?, None);
             grant(&tx, holder, target, now - 10)?;
             let given = grant(&tx, holder, target, now)?;
-            assert_eq!(held(&tx, id(holder)?)?, [target]);
+            let right = KillRight {
+                counterpart_character_id: target,
+                issued_filetime: now,
+            };
+            assert_eq!(held(&tx, id(holder)?)?, [right]);
+            assert!(right.is_live_at(now + KILL_RIGHT_LIFETIME - 1));
+            assert!(!right.is_live_at(now + KILL_RIGHT_LIFETIME));
             tx.commit()?;
             Ok(given)
         })?;

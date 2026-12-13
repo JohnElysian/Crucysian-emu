@@ -15,7 +15,6 @@ use crucysian_storage::{
     CharacterStateSnapshot, Storage,
     inventory_trash::{PreparedTrash, TrashCommand, TrashError, TrashReceipt},
 };
-use rsa::rand_core::{OsRng, RngCore};
 use std::{
     sync::{
         Arc,
@@ -130,7 +129,7 @@ impl InventoryTrashService {
             "trash catalog does not match selected publication"
         );
         let mut nonce = [0; 16];
-        OsRng.try_fill_bytes(&mut nonce)?;
+        getrandom::fill(&mut nonce)?;
         let command = TrashCommand {
             server_nonce: nonce,
             account_id: session.account().id,

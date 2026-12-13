@@ -458,6 +458,7 @@ fn main() {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     struct Temp(PathBuf);
     #[test]
@@ -484,13 +485,15 @@ mod tests {
     }
     impl Temp {
         fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
             let p = env::temp_dir().join(format!(
-                "crucysian-follow-{}-{}",
+                "crucysian-follow-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&p).unwrap();
             Self(p)

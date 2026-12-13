@@ -832,7 +832,7 @@ pub(crate) mod tests {
     }
     use crate::{
         account_service::{AccountLimits, AccountPolicy, AccountService},
-        crypto::{NetworkIdentity, SessionCipher},
+        crypto::SessionCipher,
         dispatch::DispatchLimits,
         gps::{AccountRequest, PasswordEvidence},
         login::{LoginHost, LoginRegistry},
@@ -849,10 +849,6 @@ pub(crate) mod tests {
         rpc::{ServiceRequest, build_service_request_payload},
     };
     use crucysian_storage::Storage;
-    use rsa::{
-        BigUint, RsaPrivateKey,
-        pkcs8::{EncodePrivateKey, LineEnding},
-    };
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1012,32 +1008,8 @@ pub(crate) mod tests {
             })
         }
     }
-    pub(crate) fn cipher_pair(dir: &std::path::Path) -> (SessionCipher, SessionCipher) {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../fixtures/cryptoapi-disposable.json")).unwrap();
-        let unhex = |name: &str| {
-            fixture[name]
-                .as_str()
-                .unwrap()
-                .as_bytes()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|v| u8::from_str_radix(std::str::from_utf8(v).unwrap(), 16).unwrap())
-                .collect::<Vec<_>>()
-        };
-        let blob = unhex("private_blob");
-        let size = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize / 8;
-        let n = BigUint::from_bytes_le(&blob[20..20 + size]);
-        let e = BigUint::from(u32::from_le_bytes(blob[16..20].try_into().unwrap()));
-        let p = BigUint::from_bytes_le(&blob[20 + size..20 + size + size / 2]);
-        let q = BigUint::from_bytes_le(&blob[20 + size + size / 2..20 + 2 * size]);
-        let d = BigUint::from_bytes_le(&blob[20 + size * 7 / 2..20 + size * 9 / 2]);
-        let key = RsaPrivateKey::from_components(n, e, d, vec![p, q]).unwrap();
-        let path = dir.join("disposable.pem");
-        std::fs::write(&path, key.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
-        let identity = NetworkIdentity::load(&path).unwrap();
-        let blob = unhex("session_simpleblob");
+    pub(crate) fn cipher_pair() -> (SessionCipher, SessionCipher) {
+        let (identity, blob) = crate::crypto::handshake_fixture();
         (
             identity.unwrap_session(&blob).unwrap(),
             identity.unwrap_session(&blob).unwrap(),
@@ -1163,7 +1135,7 @@ pub(crate) mod tests {
             let (server, _) = listener.accept().await.unwrap();
             let permit = Arc::new(Semaphore::new(1));
             let owned = permit.clone().try_acquire_owned().unwrap();
-            let (server_cipher, cipher) = cipher_pair(dir.path());
+            let (server_cipher, cipher) = cipher_pair();
             let established = test_established(server, server_cipher, login, owned).unwrap();
             let handler = Arc::new(TestHandler {
                 calls: AtomicUsize::new(0),

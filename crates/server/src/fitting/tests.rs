@@ -5,7 +5,7 @@
 //! running server may hold it.
 //!
 //! Run (the universe must be at the current schema):
-//! `cargo +1.98.1-x86_64-pc-windows-gnu test -p crucysian-server --offline fitting::tests -- --ignored --test-threads=1`
+//! `cargo +1.100.1-x86_64-pc-windows-gnu test -p crucysian-server --offline fitting::tests -- --ignored --test-threads=1`
 //!
 //! The universe is `runtime/crucysian.sqlite` and the client `../Client`, both beside
 //! `Emulator`; `CRUCYSIAN_REAL_DB` names another universe. The pilot is the docked

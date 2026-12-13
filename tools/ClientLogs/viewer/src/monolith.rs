@@ -147,17 +147,28 @@ impl Monolith {
         let any = core.level.is_some();
         for level in Level::ALL {
             let n = core.session.store.totals[level.index()];
-            let shown = ui.ctx().animate_value_with_time(Id::new(("count", level.index())), n as f32, 0.35).round().max(0.0) as u64;
+            let shown = ui
+                .ctx()
+                .animate_value_with_time(Id::unique(("count", level.index())), n as f32, 0.35)
+                .round()
+                .max(0.0) as u64;
             let digits = group_digits(shown);
             // Each total reserves room by the digit count of its final value
             // (never the rolling one), so large counts never touch their
             // neighbour and the layout beside them (search) stays still.
             let numeral_w = group_digits(n).len() as f32 * NUMERAL_ADVANCE;
             let slot = STAT_W.max(numeral_w + STAT_GAP);
-            let block = Rect::from_min_size(pos2(x - 10.0, rect.top() + 14.0), vec2(slot - 8.0, 88.0));
-            let response = ui.interact(block, Id::new(("stat", level.index())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let block =
+                Rect::from_min_size(pos2(x - 10.0, rect.top() + 14.0), vec2(slot - 8.0, 88.0));
+            let response = ui
+                .interact(block, Id::unique(("stat", level.index())), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
             let on = core.level == Some(level);
-            let hover = ui.ctx().animate_bool_with_time(Id::new(("stat-hover", level.index())), response.hovered(), 0.15);
+            let hover = ui.ctx().animate_bool_with_time(
+                Id::unique(("stat-hover", level.index())),
+                response.hovered(),
+                0.15,
+            );
             let color = if n == 0 {
                 t.text4
             } else if matches!(level, Level::Error | Level::Warning) {

@@ -10,13 +10,13 @@ $localCargo = Join-Path $toolRoot 'cargo'
 $localRustup = Join-Path $toolRoot 'rustup'
 $localGcc = Join-Path $toolRoot 'gcc\mingw64\bin\gcc.exe'
 $gccReady = Join-Path $toolRoot 'gcc\.ready'
-$rustVersion = '1.98.1-x86_64-pc-windows-gnu'
+$rustVersion = '1.100.1-x86_64-pc-windows-gnu'
 # rustup-init's minimal profile for this host installs these components.
 $rustComponents = 4
 $rustup = @{
-    Url = 'https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-pc-windows-gnu/rustup-init.exe'
-    Size = 14698490
-    Sha256 = 'd2845ad914acf5add202100c0a7ddf19ab1c3e52521e12841bafff13888e49bb'
+    Url = 'https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-gnu/rustup-init.exe'
+    Size = 14862151
+    Sha256 = 'f6289656ce42e1099f3cbc6f10ef6321dfde54773faf599dd36fd3b1f07d9103'
     File = Join-Path $toolRoot 'rustup-init.exe'
 }
 $compiler = @{

@@ -9,5 +9,5 @@ if exist "%~dp0..\_local\toolchain\cargo\bin\cargo.exe" (
 )
 if exist "%~dp0..\_local\toolchain\gcc\.ready" if exist "%~dp0..\_local\toolchain\gcc\mingw64\bin\gcc.exe" set "PATH=%~dp0..\_local\toolchain\gcc\mingw64\bin;%PATH%"
 rem --locked: build exactly the reviewed Cargo.lock, never a newly resolved one.
-cargo +1.98.1-x86_64-pc-windows-gnu build --release --locked -p %~1
+cargo +1.100.1-x86_64-pc-windows-gnu build --release --locked -p %~1
 exit /b %errorlevel%

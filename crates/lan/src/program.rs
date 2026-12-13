@@ -60,7 +60,7 @@ pub fn is_eve(program: &Path) -> bool {
     let eve = fs::File::open(program)
         .and_then(|file| file.take(EVE_BYTES + 1).read_to_end(&mut bytes))
         .is_ok()
-        && format!("{:x}", Sha256::digest(&bytes)) == EVE_SHA256;
+        && base16ct::lower::encode_string(&Sha256::digest(&bytes)) == EVE_SHA256;
     seen.insert(program.to_owned(), (changed, eve));
     eve
 }

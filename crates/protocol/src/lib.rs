@@ -1355,6 +1355,33 @@ pub fn marshal_int(n: i64) -> ([u8; 9], usize) {
     };
     (out, len)
 }
+/// Native Blue v0 encoding of a single Python-2 byte string without any
+/// sharing flags. Both the installed public key and its login hash use this.
+pub fn encode_legacy_bytes(data: &[u8], table: &[Vec<u8>], max: usize) -> Result<Vec<u8>> {
+    if data.len() > max || data.len() > i32::MAX as usize || table.len() > 255 {
+        return Err(Error::Limit("legacy byte string"));
+    }
+    let mut out = vec![0x7e, 0, 0, 0, 0];
+    match data {
+        [] => out.push(14),
+        [single] => out.extend_from_slice(&[15, *single]),
+        _ => {
+            if let Some(index) = table.iter().position(|entry| entry == data) {
+                out.extend_from_slice(&[17, (index + 1) as u8]);
+            } else {
+                out.push(19);
+                if data.len() < 255 {
+                    out.push(data.len() as u8);
+                } else {
+                    out.push(255);
+                    out.extend_from_slice(&(data.len() as i32).to_le_bytes());
+                }
+                out.extend_from_slice(data);
+            }
+        }
+    }
+    Ok(out)
+}
 /// Encode the older 0x7e format with a trailing, one-based shared-object map.
 pub fn encode_legacy(graph: &Graph, limits: Limits) -> Result<Vec<u8>> {
     encode_internal(graph, limits, true)

@@ -180,14 +180,37 @@ impl Horizon {
         let y = full.top() + 176.0;
         for ((level, number), w) in parts.into_iter().zip(widths) {
             let hit = Rect::from_min_max(pos2(x - 8.0, y - 16.0), pos2(x + w + 8.0, y + 16.0));
-            let response = ui.interact(hit, Id::new(("total", level.index())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let response = ui
+                .interact(hit, Id::unique(("total", level.index())), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
             let on = core.level == Some(level);
             let n = core.session.store.totals[level.index()];
             let base = if n == 0 { t.text4 } else if matches!(level, Level::Error | Level::Warning) { t.level(level) } else { t.text };
             let dim = if any && !on { 0.4 } else { 1.0 };
-            let hover = ui.ctx().animate_bool_with_time(Id::new(("total-hover", level.index())), response.hovered(), 0.15);
-            let num = painter.text(pos2(x, y), Align2::LEFT_CENTER, &number, font(fonts::UI_LIGHT, 17.0), alpha(base, (dim + 0.3 * hover).min(1.0)));
-            kit::caps(painter, pos2(num.right() + 8.0, y + 1.0), Align2::LEFT_CENTER, &level.plural().to_uppercase(), 9.0, if on { t.accent } else { mix(t.text3, t.text2, hover) });
+            let hover = ui.ctx().animate_bool_with_time(
+                Id::unique(("total-hover", level.index())),
+                response.hovered(),
+                0.15,
+            );
+            let num = painter.text(
+                pos2(x, y),
+                Align2::LEFT_CENTER,
+                &number,
+                font(fonts::UI_LIGHT, 17.0),
+                alpha(base, (dim + 0.3 * hover).min(1.0)),
+            );
+            kit::caps(
+                painter,
+                pos2(num.right() + 8.0, y + 1.0),
+                Align2::LEFT_CENTER,
+                &level.plural().to_uppercase(),
+                9.0,
+                if on {
+                    t.accent
+                } else {
+                    mix(t.text3, t.text2, hover)
+                },
+            );
             if on {
                 painter.rect_filled(Rect::from_min_size(pos2(x, y + 13.0), vec2(w, 1.0)), CornerRadius::ZERO, alpha(t.accent, 0.8));
             }
@@ -260,7 +283,9 @@ impl Horizon {
                 painter.text(pos2(l.right() + 6.0, at.y - 1.0), Align2::LEFT_CENTER, pid_text, font(fonts::MONO, 9.0), t.text4);
             }
             let hit = Rect::from_center_size(at, vec2(36.0, 36.0));
-            let response = ui.interact(hit, Id::new(("satellite", pid)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let response = ui
+                .interact(hit, Id::unique(("satellite", pid)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
             if response.clicked() {
                 core.pid = if on { None } else { Some(pid) };
                 core.list.follow = true;

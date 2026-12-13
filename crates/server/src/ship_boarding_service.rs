@@ -30,7 +30,6 @@ use crucysian_storage::{
     },
     skills::SkillSnapshot,
 };
-use rsa::rand_core::{OsRng, RngCore};
 use std::{sync::Arc, time::Duration};
 
 pub const SHIP_METHODS: &[&str] = &["MachoResolveObject", "MachoBindObject"];
@@ -468,7 +467,7 @@ impl ShipBoardingService {
             None
         };
         let mut operation = [0u8; 16];
-        OsRng.try_fill_bytes(&mut operation)?;
+        getrandom::fill(&mut operation)?;
         let command = BoardingCommit {
             operation,
             request,

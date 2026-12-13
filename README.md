@@ -33,7 +33,8 @@ The original client, a modern Rust server, and a persistent universe that is you
 
 <p align="center">
 You need <b>Windows x64</b> and your own Crucible client, <b>build 360229</b>.<br>
-Everything comes ready to run, so nothing is compiled, and everything stays on your machine.
+<b>Start with a fresh install on every PC.</b> Use an unmodified client and run <code>Setup.bat</code> in a new folder.<br>
+Setup generates a new 2,048-bit server key. Leave older keys and prepared clients in their original folders.
 </p>
 
 <div align="center">
@@ -49,7 +50,7 @@ Everything comes ready to run, so nothing is compiled, and everything stays on y
 </div>
 
 <p align="center">
-<b>Playing with others at home?</b> Turn on <b>LAN</b> in Setup, then copy the <code>ClientSETUP</code> folder it makes to another PC<br>
+<b>Playing with others at home?</b> Turn on <b>LAN</b> in Setup, then copy the new <code>ClientSETUP</code> folder to each joining PC<br>
 and open <code>ClientSETUP.bat</code> there. It finds your server, gets a client and opens the game.
 </p>
 

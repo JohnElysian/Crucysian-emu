@@ -11,6 +11,8 @@ name = "gps_probe"
 path = "src/bin/gps_probe.rs"
 
 [dependencies]
+getrandom.workspace = true
+base16ct.workspace = true
 crucysian-cache = { path = "../cache" }
 crucysian-domain = { path = "../domain" }
 crucysian-protocol = { path = "../protocol" }
@@ -20,7 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 sha2.workspace = true
-getrandom = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

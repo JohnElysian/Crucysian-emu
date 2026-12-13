@@ -117,11 +117,14 @@ pub struct PilotChange {
     pub character: u64,
     pub moves: MoveReceipt,
     pub balance: Option<i64>,
+    pub margin_cancelled: bool,
 }
-/// Everyone a market operation touched: the pilot acting first.
+/// Everyone a market operation touched. The actor comes first unless only
+/// unfunded bids were cancelled, in which case only their owners changed.
 pub struct Traded {
     pub type_id: u32,
     pub pilots: Vec<PilotChange>,
+    pub quote_changed: bool,
 }
 impl Traded {
     fn pilot(&mut self, character: i64) -> &mut PilotChange {
@@ -304,11 +307,13 @@ impl Storage {
         })
     }
 
-    /// End one expired order. `None` when something else ended it first.
+    /// End one expired order. `None` if it is no longer open or due.
     pub fn expire_market_order(&self, order: i64, at: u64) -> Result<Option<Traded>> {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some(standing) = read_order(&tx, order)? else { return Ok(None) };
+            let Some(standing) = read_order(&tx, order, true)? else {
+                return Ok(None);
+            };
             let place = station_place(&tx, standing.station)?;
             let trader = Trader {
                 account: 0,
@@ -419,13 +424,14 @@ fn station_place(tx: &Transaction<'_>, station: i64) -> Result<Place> {
     }
     Ok(place)
 }
-fn read_order(tx: &Transaction<'_>, order: i64) -> Result<Option<Standing>> {
+fn read_order(tx: &Transaction<'_>, order: i64, due_only: bool) -> Result<Option<Standing>> {
     Ok(tx
         .prepare_cached(
             "SELECT owner_id,station_id,type_id,price,vol_remaining,escrow,bid,range_value,min_volume,issued_at
-             FROM market_orders WHERE order_id=?1 AND state='open' AND source='player' AND is_corp=0 AND vol_remaining>0",
+             FROM market_orders WHERE order_id=?1 AND state='open' AND source='player' AND is_corp=0 AND vol_remaining>0
+               AND (NOT ?2 OR julianday(issued_at)+duration_days<=julianday('now'))",
         )?
-        .query_row([order], |r| {
+        .query_row((order, due_only), |r| {
             Ok(Standing {
                 order,
                 pilot: r.get(0)?,
@@ -443,7 +449,9 @@ fn read_order(tx: &Transaction<'_>, order: i64) -> Result<Option<Standing>> {
         .optional()?)
 }
 fn own_order(tx: &Transaction<'_>, trader: &Trader, order: i64) -> Result<Standing> {
-    read_order(tx, order)?.filter(|standing| standing.pilot as u64 == trader.character).ok_or(Error::NotFound)
+    read_order(tx, order, false)?
+        .filter(|standing| standing.pilot as u64 == trader.character)
+        .ok_or(Error::NotFound)
 }
 fn old_enough(standing: &Standing, at: u64) -> Result<()> {
     let issued = market_common::unix_timestamp(&standing.issued_at)
@@ -557,6 +565,16 @@ fn place(
     let remaining = market.meet(own, bid, order.price_minor, &place, range, i64::from(order.min_volume), quantity)?;
     let filled = quantity - remaining;
     if filled == 0 && !stands {
+        if let Side::Sell { item } = order.side
+            && market.traded.pilots.iter().any(|p| p.margin_cancelled)
+        {
+            // A valid sell attempt retires unfunded bids even when none fill.
+            // Refuse the seller only after the refunds and book changes commit.
+            market.check_stack(item, quantity, &place)?;
+            market.traded.pilots.remove(0);
+            market.traded.quote_changed = true;
+            return Ok(market.traded);
+        }
         return Err(Error::Conflict("quoted order changed"));
     }
     if let Side::Sell { item } = order.side {
@@ -612,7 +630,11 @@ fn escrow_party() -> Party {
 impl<'t, 'c> Market<'t, 'c> {
     fn new(tx: &'t Transaction<'c>, trader: &'t Trader, type_id: u32, region: i64) -> Result<Self> {
         let actor = id(trader.character)?;
-        let mut traded = Traded { type_id, pilots: Vec::new() };
+        let mut traded = Traded {
+            type_id,
+            pilots: Vec::new(),
+            quote_changed: false,
+        };
         traded.pilot(actor);
         Ok(Self { tx, trader, actor, type_id, region, now: market_common::now_rfc3339(), traded })
     }
@@ -681,11 +703,13 @@ impl<'t, 'c> Market<'t, 'c> {
         let standing = if buying {
             "SELECT order_id,owner_id,station_id,solar_system_id,price,vol_remaining,min_volume,range_value,issued_at
              FROM market_orders WHERE region_id=?1 AND type_id=?2 AND bid=0 AND state='open' AND price<=?3
-               AND is_corp=0 AND vol_remaining>0 AND owner_id<>?4"
+               AND is_corp=0 AND vol_remaining>0 AND owner_id<>?4
+               AND julianday(issued_at)+duration_days>julianday('now')"
         } else {
             "SELECT order_id,owner_id,station_id,solar_system_id,price,vol_remaining,min_volume,range_value,issued_at
              FROM market_orders WHERE region_id=?1 AND type_id=?2 AND bid=1 AND state='open' AND price>=?3
-               AND is_corp=0 AND vol_remaining>0 AND owner_id<>?4"
+               AND is_corp=0 AND vol_remaining>0 AND owner_id<>?4
+               AND julianday(issued_at)+duration_days>julianday('now')"
         };
         let mut query = self.tx.prepare_cached(standing)?;
         let mut rows = query.query((self.region, self.type_id, isk(limit_minor), self.actor))?;
@@ -765,7 +789,9 @@ impl<'t, 'c> Market<'t, 'c> {
             Dealer::Seed => npc,
             Dealer::Pilot(pilot) => character_party(self.tx, pilot)?,
             Dealer::Standing { order, pilot } => {
-                let Some(standing) = read_order(self.tx, order)? else { return Ok(false) };
+                let Some(standing) = read_order(self.tx, order, false)? else {
+                    return Ok(false);
+                };
                 let put_aside = share(standing.escrow_minor, quantity, standing.remaining);
                 // With Margin Trading the rest comes from the wallet now. A buyer without
                 // it loses the order and keeps the escrow.
@@ -773,6 +799,7 @@ impl<'t, 'c> Market<'t, 'c> {
                     Ok(()) => {}
                     Err(Error::InsufficientIsk { .. }) if pilot != self.actor => {
                         self.close(&standing, CANCELLED)?;
+                        self.traded.pilot(pilot).margin_cancelled = true;
                         return Ok(false);
                     }
                     Err(error) => return Err(error),
@@ -972,9 +999,7 @@ impl<'t, 'c> Market<'t, 'c> {
         })
     }
 
-    /// Take goods out of the seller's hangar: the whole stack goes to the station's
-    /// owner, or the stack keeps what was not sold.
-    fn take_stack(&mut self, item: u64, quantity: i64, place: &Place) -> Result<()> {
+    fn check_stack(&self, item: u64, quantity: i64, place: &Place) -> Result<i64> {
         let (item_id, seller) = (id(item)?, self.actor);
         let old: i64 = self
             .tx
@@ -991,6 +1016,14 @@ impl<'t, 'c> Market<'t, 'c> {
         if old < quantity {
             return Err(Error::Conflict("item quantity changed"));
         }
+        Ok(old)
+    }
+
+    /// Take goods out of the seller's hangar: the whole stack goes to the station's
+    /// owner, or the stack keeps what was not sold.
+    fn take_stack(&mut self, item: u64, quantity: i64, place: &Place) -> Result<()> {
+        let old = self.check_stack(item, quantity, place)?;
+        let (item_id, seller) = (id(item)?, self.actor);
         let (station, whole) = (place.station as u64, old == quantity);
         let left = if whole { quantity } else { old - quantity };
         let row = InventoryItem {
@@ -1022,4 +1055,4 @@ impl<'t, 'c> Market<'t, 'c> {
 
 #[cfg(test)]
 #[path = "market_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -6,14 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+crucysian-domain = { path = "../domain" }
+getrandom.workspace = true
+base16ct.workspace = true
 anyhow.workspace = true
-rsa = "0.9"
+rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.11", features = ["oid"] }
 socket2 = "0.6"
 tokio.workspace = true
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

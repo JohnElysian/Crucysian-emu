@@ -239,7 +239,7 @@ fn valid_identity(value: u64) -> bool {
 }
 fn allocate_counter(counter: &AtomicU64) -> Result<u64> {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             if valid_identity(value) {
                 Some(value + 1)
             } else {

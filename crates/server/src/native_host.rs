@@ -2159,7 +2159,7 @@ impl PreparedHost {
             "bulk_sources":baseline.sources().len(),"registry_services":registry.len(),
             "agent_catalog":{"rows":agent_count,"wire_bytes":agent_wire_bytes,"prepared_graph_heap_bytes":agent_graph_heap_bytes},
             "game":config.game,"http":config.http,"lan":config.lan,"duration_seconds":config.duration.map(|duration| duration.as_secs()),
-            "network_public_key_sha256":format!("{:x}",Sha256::digest(identity.public_key_blob()?)),
+            "network_public_key_sha256":base16ct::lower::encode_string(&Sha256::digest(identity.public_key_blob()?)),
             "prefetch_policy":"lazy_verified_bulk", "initial_client_notification":"source_derived_native_unverified",
             "creation_catalog":if catalog_enabled {"explicit_cross_version_reconstruction"} else {"not_enabled"},
             "character_creation":if catalog_enabled {"membership_policy"} else {"not_enabled"},

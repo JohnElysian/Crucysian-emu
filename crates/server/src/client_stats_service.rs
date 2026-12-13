@@ -10,7 +10,6 @@ use anyhow::{Context, Result, bail, ensure};
 use crucysian_domain::compatibility::matches_target_marshal_table;
 use crucysian_protocol::{Graph, Limits, NodeId, Value, encode_legacy, rpc::ServiceRequest};
 use crucysian_storage::Storage;
-use rsa::rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -301,8 +300,7 @@ impl Journal {
         }
         directories.push(open_directory(&directory)?);
         let mut random = [0u8; 16];
-        OsRng
-            .try_fill_bytes(&mut random)
+        getrandom::fill(&mut random)
             .map_err(|_| anyhow::anyhow!("client statistics randomness unavailable"))?;
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let path = directory.join(format!("reports-{suffix}.ndjson"));

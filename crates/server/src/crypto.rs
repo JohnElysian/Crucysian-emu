@@ -1,39 +1,34 @@
 //! Native-compatible CryptoAPI primitives. Inputs are already marshalled by the wire layer.
 //! Build 360229 Crypto.py supplies 3DES/CBC, zero default IV and per-message final padding.
 use anyhow::{Context, Result, bail, ensure};
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
-use rsa::{
-    Pkcs1v15Encrypt, Pkcs1v15Sign, RsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts,
-};
-use sha1::Digest;
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+use crucysian_domain::compatibility::NETWORK_KEY_BITS;
+use rsa::{PrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
 use std::{fs, path::Path};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub struct NetworkIdentity(RsaPrivateKey);
+pub struct NetworkIdentity(PrivateKey);
 impl NetworkIdentity {
     pub fn load(path: &Path) -> Result<Self> {
         let pem = Zeroizing::new(fs::read_to_string(path).context("Cannot read server identity")?);
-        let key = RsaPrivateKey::from_pkcs8_pem(&pem).context("Invalid server identity")?;
+        let key = PrivateKey::from_pkcs8_pem(&pem).context("Invalid server identity")?;
         key.validate().context("Invalid RSA private components")?;
         ensure!(
-            key.n().bits() == 512,
-            "Server identity must match Crucible's 512-bit network-key profile"
+            key.n().bit_width() as usize == NETWORK_KEY_BITS,
+            "This server needs a fresh installation with a {NETWORK_KEY_BITS}-bit network key. Existing keys were preserved."
         );
         Ok(Self(key))
     }
     /// Native PUBLICKEYBLOB for the exact Crucible network profile (not the code-signing key).
     pub fn public_key_blob(&self) -> Result<Vec<u8>> {
-        ensure!(self.0.n().bits() == 512, "Unsupported network RSA modulus");
-        let exponent = self.0.e().to_bytes_le();
+        let exponent = self.0.e().to_le_bytes_trimmed_vartime();
         ensure!(exponent.len() <= 4, "Unsupported network RSA exponent");
         let mut out = vec![6, 2, 0, 0, 0, 0xa4, 0, 0, b'R', b'S', b'A', b'1'];
-        out.extend_from_slice(&512u32.to_le_bytes());
+        out.extend_from_slice(&self.0.n().bit_width().to_le_bytes());
         let mut public_exponent = [0; 4];
         public_exponent[..exponent.len()].copy_from_slice(&exponent);
         out.extend_from_slice(&public_exponent);
-        let mut modulus = self.0.n().to_bytes_le();
-        modulus.resize(64, 0);
-        out.extend_from_slice(&modulus);
+        out.extend_from_slice(&self.0.n().to_le_bytes());
         Ok(out)
     }
     pub fn unwrap_session(&self, blob: &[u8]) -> Result<SessionCipher> {
@@ -50,7 +45,7 @@ impl NetworkIdentity {
         encrypted.reverse();
         let key = Zeroizing::new(
             self.0
-                .decrypt_blinded(&mut rsa::rand_core::OsRng, Pkcs1v15Encrypt, &encrypted)
+                .pkcs1v15_decrypt(&encrypted)
                 .context("Session-key unwrap failed")?,
         );
         ensure!(key.len() == 24, "Invalid 3DES session-key size");
@@ -62,11 +57,7 @@ impl NetworkIdentity {
     pub fn sign_marshaled(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let mut signature = self
             .0
-            .sign_with_rng(
-                &mut rsa::rand_core::OsRng,
-                Pkcs1v15Sign::new::<sha1::Sha1>(),
-                &sha1::Sha1::digest(bytes),
-            )
+            .pkcs1v15_sign::<sha1::Sha1>(bytes)
             .context("Handshake signing failed")?;
         signature.reverse();
         Ok(signature)
@@ -82,7 +73,7 @@ impl SessionCipher {
     pub fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>> {
         let cipher = cbc::Encryptor::<des::TdesEde3>::new_from_slices(&self.key, &[0; 8])
             .map_err(|_| anyhow::anyhow!("Invalid session key"))?;
-        Ok(cipher.encrypt_padded_vec_mut::<Pkcs7>(plain))
+        Ok(cipher.encrypt_padded_vec::<Pkcs7>(plain))
     }
     pub fn decrypt(&self, encrypted: &[u8]) -> Result<Vec<u8>> {
         if encrypted.is_empty() || !encrypted.len().is_multiple_of(8) {
@@ -91,15 +82,38 @@ impl SessionCipher {
         let cipher = cbc::Decryptor::<des::TdesEde3>::new_from_slices(&self.key, &[0; 8])
             .map_err(|_| anyhow::anyhow!("Invalid session key"))?;
         cipher
-            .decrypt_padded_vec_mut::<Pkcs7>(encrypted)
+            .decrypt_padded_vec::<Pkcs7>(encrypted)
             .map_err(|_| anyhow::anyhow!("Invalid encrypted message"))
     }
+}
+
+/// One disposable key per test process. Exercise the same import and full-size
+/// SIMPLEBLOB as a newly installed client, without persisting a fixture key.
+#[cfg(test)]
+pub(crate) fn handshake_fixture() -> (NetworkIdentity, Vec<u8>) {
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use std::sync::LazyLock;
+    static KEY: LazyLock<NetworkIdentity> = LazyLock::new(|| {
+        let private = PrivateKey::new(&mut getrandom::SysRng, NETWORK_KEY_BITS).unwrap();
+        let keyfile = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            keyfile.path(),
+            private.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap();
+        NetworkIdentity::load(keyfile.path()).unwrap()
+    });
+    let mut session = vec![1, 2, 0, 0, 3, 0x66, 0, 0, 0, 0xa4, 0, 0];
+    let key: [u8; 24] = std::array::from_fn(|i| i as u8 + 1);
+    let encrypted = KEY.0.to_public_key().pkcs1v15_encrypt(&key).unwrap();
+    session.extend(encrypted.into_iter().rev());
+    (NetworkIdentity(KEY.0.clone()), session)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsa::BigUint;
+    use rsa::BoxedUint;
     fn unhex(s: &str) -> Vec<u8> {
         s.as_bytes()
             .as_chunks::<2>()
@@ -119,13 +133,22 @@ mod tests {
             &[7, 2, 0, 0, 0, 0xa4, 0, 0, b'R', b'S', b'A', b'2']
         );
         let size = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize / 8;
-        let e = BigUint::from(u32::from_le_bytes(blob[16..20].try_into().unwrap()));
-        let n = BigUint::from_bytes_le(&blob[20..20 + size]);
-        let p = BigUint::from_bytes_le(&blob[20 + size..20 + size + size / 2]);
-        let q = BigUint::from_bytes_le(&blob[20 + size + size / 2..20 + 2 * size]);
-        let d = BigUint::from_bytes_le(&blob[20 + size * 7 / 2..20 + size * 9 / 2]);
-        let identity =
-            NetworkIdentity(RsaPrivateKey::from_components(n, e, d, vec![p, q]).unwrap());
+        let e = BoxedUint::from(u32::from_le_bytes(blob[16..20].try_into().unwrap()));
+        let n = BoxedUint::from_le_slice_vartime(&blob[20..20 + size]);
+        let p = BoxedUint::from_le_slice_vartime(&blob[20 + size..20 + size + size / 2]);
+        let q = BoxedUint::from_le_slice_vartime(&blob[20 + size + size / 2..20 + 2 * size]);
+        let d = BoxedUint::from_le_slice_vartime(&blob[20 + size * 7 / 2..20 + size * 9 / 2]);
+        let identity = NetworkIdentity(PrivateKey::from_components(n, e, d, vec![p, q]).unwrap());
+        // The archived interoperability vector is useful for checking byte order,
+        // but its old key is no longer accepted as a server identity.
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            file.path(),
+            identity.0.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert!(NetworkIdentity::load(file.path()).is_err());
         assert_eq!(identity.public_key_blob().unwrap(), bytes("public_blob"));
         let cipher = identity
             .unwrap_session(&bytes("session_simpleblob"))

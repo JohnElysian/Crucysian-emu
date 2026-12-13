@@ -31,7 +31,6 @@ use crucysian_storage::{
     account_profile::AccountProfile,
     accounts::{Account, AccountAccess},
 };
-use rsa::rand_core::{OsRng, RngCore};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -341,9 +340,7 @@ impl LoginRegistry {
         let mut sid = None;
         for _ in 0..16 {
             let mut bytes = [0; 8];
-            OsRng
-                .try_fill_bytes(&mut bytes)
-                .map_err(|_| anyhow!("session identity entropy failed"))?;
+            getrandom::fill(&mut bytes).map_err(|_| anyhow!("session identity entropy failed"))?;
             let candidate = u64::from_le_bytes(bytes) & i64::MAX as u64;
             if candidate != 0 && !state.session_ids.contains(&candidate) {
                 sid = Some(candidate);
@@ -583,7 +580,7 @@ impl LoginSession {
         );
         let previous = self
             .last_bound_reference
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
                 last.checked_add(1)
                     .map(|next| next.max(wallclock_filetime))
                     .filter(|next| *next <= i64::MAX as u64)

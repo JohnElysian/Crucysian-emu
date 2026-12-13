@@ -1,11 +1,11 @@
 //! The finding and joining messages, and the server identity that signs them.
 use crate::Door;
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use crucysian_domain::compatibility::{ARCHIVE_KEY_BITS, NETWORK_KEY_BITS};
 use rsa::{
-    RsaPrivateKey, RsaPublicKey,
+    PrivateKey, PublicKey,
     pkcs1v15::{Signature, SigningKey, VerifyingKey},
     pkcs8::DecodePrivateKey,
-    rand_core::OsRng,
     signature::{RandomizedSigner, SignatureEncoding, Verifier},
     traits::PublicKeyParts,
 };
@@ -19,11 +19,11 @@ use std::{
 
 const FIND: &[u8; 8] = b"CRUCLAN1";
 const JOIN: &[u8; 8] = b"CRUCLINK";
-const JOIN_VERSION: u8 = 1;
-const SIGNED: &[u8] = b"crucysian lan link v1";
+const JOIN_VERSION: u8 = 2;
+const SIGNED: &[u8] = b"crucysian lan link v2";
 pub const PROBE_BYTES: usize = 64;
 pub const HELLO_BYTES: usize = 96;
-pub const SIGNATURE_BYTES: usize = 128;
+pub const SIGNATURE_BYTES: usize = NETWORK_KEY_BITS / 8;
 /// CryptoAPI key kinds in the two public blobs.
 const KEY_EXCHANGE: u32 = 0xa400;
 const SIGNING: u32 = 0x2400;
@@ -64,7 +64,7 @@ impl Refusal {
     }
 }
 
-/// The server's two keys: the one EVE logs in with, and the one that signs hellos.
+/// The network key signs LAN hellos. Both public keys identify this installation.
 pub struct Identity {
     signing: SigningKey<Sha256>,
     network_key: Vec<u8>,
@@ -74,24 +74,25 @@ pub struct Identity {
 impl Identity {
     /// The installation's existing key pair (`config/crypto`).
     pub fn load(keys: &Path) -> Result<Self> {
-        let key = |name: &str, bits: usize| -> Result<RsaPrivateKey> {
+        let key = |name: &str, bits: usize| -> Result<PrivateKey> {
             let path = keys.join(name);
             let pem = fs::read_to_string(&path)
                 .with_context(|| format!("Cannot read the server key {}", path.display()))?;
-            let key = RsaPrivateKey::from_pkcs8_pem(&pem).context("Damaged server key")?;
+            let key = PrivateKey::from_pkcs8_pem(&pem).context("Damaged server key")?;
             ensure!(
-                key.n().bits() == bits,
-                "The server key has an unexpected size"
+                key.n().bit_width() as usize == bits,
+                "This server identity needs a fresh installation with new keys"
             );
             Ok(key)
         };
-        let network = key("server-private-key.pk8.pem", 512)?;
-        let signing = key("code-signing-private-key.pk8.pem", 1024)?;
-        let network_key = public_blob(&RsaPublicKey::from(&network), KEY_EXCHANGE)?;
-        let identity_key = public_blob(&RsaPublicKey::from(&signing), SIGNING)?;
+        let network = key("server-private-key.pk8.pem", NETWORK_KEY_BITS)?;
+        let signing = key("code-signing-private-key.pk8.pem", ARCHIVE_KEY_BITS)?;
+        let network_key = public_blob(&PublicKey::from(&network), KEY_EXCHANGE)?;
+        let identity_key = public_blob(&PublicKey::from(&signing), SIGNING)?;
         Ok(Self {
             id: server_id(&network_key, &identity_key),
-            signing: SigningKey::new(signing),
+            // Prove possession of the network key, not the smaller archive key.
+            signing: SigningKey::new(network),
             network_key,
             identity_key,
         })
@@ -99,12 +100,13 @@ impl Identity {
     pub fn id(&self) -> [u8; 32] {
         self.id
     }
-    pub(crate) fn sign(&self, hello: &[u8; HELLO_BYTES]) -> Vec<u8> {
+    pub(crate) fn sign(&self, hello: &[u8; HELLO_BYTES]) -> Result<Vec<u8>> {
         // Blinded: a visitor chooses these bytes, and must learn nothing from the time
         // the key takes over them.
-        self.signing
-            .sign_with_rng(&mut OsRng, &signed_bytes(hello))
-            .to_vec()
+        Ok(self
+            .signing
+            .try_sign_with_rng(&mut getrandom::SysRng, &signed_bytes(hello))?
+            .to_vec())
     }
     pub(crate) fn card(&self, door: &Door, pilots: usize) -> ServerCard {
         ServerCard {
@@ -130,11 +132,11 @@ pub fn server_id(network_key: &[u8], identity_key: &[u8]) -> [u8; 32] {
 }
 
 /// A CryptoAPI PUBLICKEYBLOB.
-fn public_blob(key: &RsaPublicKey, algorithm: u32) -> Result<Vec<u8>> {
+fn public_blob(key: &PublicKey, algorithm: u32) -> Result<Vec<u8>> {
     let bytes = key.size();
-    let mut modulus = key.n().to_bytes_le();
+    let mut modulus = key.n().to_le_bytes().into_vec();
     modulus.resize(bytes, 0);
-    let mut exponent = key.e().to_bytes_le();
+    let mut exponent = key.e().to_le_bytes_trimmed_vartime().into_vec();
     ensure!(exponent.len() <= 4, "unexpected RSA exponent");
     exponent.resize(4, 0);
     let mut blob = vec![6, 2, 0, 0];
@@ -145,14 +147,14 @@ fn public_blob(key: &RsaPublicKey, algorithm: u32) -> Result<Vec<u8>> {
     blob.extend_from_slice(&modulus);
     Ok(blob)
 }
-fn key_from_blob(blob: &[u8], algorithm: u32, bits: usize) -> Result<RsaPublicKey> {
+fn key_from_blob(blob: &[u8], algorithm: u32, bits: usize) -> Result<PublicKey> {
     ensure!(blob.len() == 20 + bits / 8, "unexpected public key size");
-    let key = RsaPublicKey::new(
-        rsa::BigUint::from_bytes_le(&blob[20..]),
-        rsa::BigUint::from_bytes_le(&blob[16..20]),
+    let key = PublicKey::new(
+        rsa::BoxedUint::from_le_slice_vartime(&blob[20..]),
+        rsa::BoxedUint::from_le_slice_vartime(&blob[16..20]),
     )?;
     ensure!(
-        key.n().bits() == bits && public_blob(&key, algorithm)? == blob,
+        key.n().bit_width() as usize == bits && public_blob(&key, algorithm)? == blob,
         "unexpected public key"
     );
     Ok(key)
@@ -179,11 +181,11 @@ impl ServerCard {
             .map_err(|_| anyhow!("unexpected server id"))
     }
     /// The key EVE logs in with, as the client stores it.
-    pub fn network_key(&self) -> Result<RsaPublicKey> {
-        key_from_blob(&unhex(&self.network_key)?, KEY_EXCHANGE, 512)
+    pub fn network_key(&self) -> Result<PublicKey> {
+        key_from_blob(&unhex(&self.network_key)?, KEY_EXCHANGE, NETWORK_KEY_BITS)
     }
-    fn identity_key(&self) -> Result<RsaPublicKey> {
-        key_from_blob(&unhex(&self.identity_key)?, SIGNING, 1024)
+    fn identity_key(&self) -> Result<PublicKey> {
+        key_from_blob(&unhex(&self.identity_key)?, SIGNING, ARCHIVE_KEY_BITS)
     }
     /// Both keys are real and the id is theirs.
     pub fn check(&self) -> Result<()> {
@@ -294,7 +296,7 @@ pub fn verify_hello(
     hello: &[u8; HELLO_BYTES],
     signature: &[u8; SIGNATURE_BYTES],
 ) -> Result<()> {
-    let key = VerifyingKey::<Sha256>::new(card.identity_key()?);
+    let key = VerifyingKey::<Sha256>::new(card.network_key()?);
     key.verify(&signed_bytes(hello), &Signature::try_from(&signature[..])?)
         .context("This is not the server you set up with.")
 }
@@ -315,7 +317,7 @@ fn unhex(text: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use rsa::{pkcs8::EncodePrivateKey, rand_core::OsRng};
+    use rsa::pkcs8::EncodePrivateKey;
 
     pub(crate) fn door() -> Door {
         Door {
@@ -328,10 +330,10 @@ pub(crate) mod tests {
     pub(crate) fn identity() -> Result<Identity> {
         let folder = tempfile::tempdir()?;
         for (name, bits) in [
-            ("server-private-key.pk8.pem", 512),
-            ("code-signing-private-key.pk8.pem", 1024),
+            ("server-private-key.pk8.pem", NETWORK_KEY_BITS),
+            ("code-signing-private-key.pk8.pem", ARCHIVE_KEY_BITS),
         ] {
-            let key = RsaPrivateKey::new(&mut OsRng, bits)?;
+            let key = PrivateKey::new(&mut getrandom::SysRng, bits)?;
             fs::write(
                 folder.path().join(name),
                 key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)?.as_bytes(),
@@ -370,7 +372,10 @@ pub(crate) mod tests {
         let bytes = hello.encode();
         assert_eq!(Hello::decode(&bytes), Ok(hello));
         let sign = |who: &Identity| -> [u8; SIGNATURE_BYTES] {
-            who.sign(&bytes).try_into().expect("a 1024-bit signature")
+            who.sign(&bytes)
+                .unwrap()
+                .try_into()
+                .expect("a network-key signature")
         };
         assert!(verify_hello(&card, &bytes, &sign(&mine)).is_ok());
         assert!(verify_hello(&card, &bytes, &sign(&other)).is_err());

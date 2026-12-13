@@ -76,7 +76,7 @@ impl Storage {
                         return Err(Error::Conflict("static publication changed"));
                     }
                     counter
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                             if n < MAX_STATIC_LEASES {
                                 n.checked_add(1)
                             } else {

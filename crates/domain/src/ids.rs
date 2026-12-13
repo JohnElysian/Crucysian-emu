@@ -161,7 +161,7 @@ pub fn next_transient_id() -> Option<i64> {
     use std::sync::atomic::{AtomicI64, Ordering};
     static NEXT: AtomicI64 = AtomicI64::new(SPACE_TRANSIENT.start);
     let id = NEXT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
             (id < SPACE_TRANSIENT.end).then_some(id + 1)
         })
         .ok()?;

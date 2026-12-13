@@ -6,8 +6,8 @@
 //! hash moved to another account never verifies. Stored as the standard PHC string.
 use super::{Error, Result};
 use argon2::{
-    Algorithm, Argon2, AssociatedData, KeyId, Params, ParamsBuilder, PasswordHash,
-    PasswordHasher, PasswordVerifier, Version, password_hash::SaltString,
+    Algorithm, Argon2, AssociatedData, KeyId, Params, ParamsBuilder, PasswordHash, PasswordHasher,
+    PasswordVerifier, Version,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -97,7 +97,6 @@ fn binding(username: &str) -> Result<AssociatedData> {
 pub(crate) fn hash(keyring: &PepperKeyring, username: &str, password: &str) -> Result<String> {
     let mut salt = [0u8; SALT_BYTES];
     getrandom::fill(&mut salt).map_err(|_| Error::Password)?;
-    let salt = SaltString::encode_b64(&salt).map_err(|_| Error::Password)?;
     let params = ParamsBuilder::new()
         .keyid(KeyId::new(keyring.active.as_bytes()).map_err(|_| Error::Password)?)
         .data(binding(username)?)
@@ -107,7 +106,7 @@ pub(crate) fn hash(keyring: &PepperKeyring, username: &str, password: &str) -> R
     Ok(
         Argon2::new_with_secret(key, Algorithm::Argon2id, Version::V0x13, params)
             .map_err(|_| Error::Password)?
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password_with_salt(password.as_bytes(), &salt)
             .map_err(|_| Error::Password)?
             .to_string(),
     )

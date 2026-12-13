@@ -264,7 +264,7 @@ async fn visitor(
         },
     };
     let mut answer = vec![0];
-    answer.extend(identity.sign(&bytes));
+    answer.extend(identity.sign(&bytes)?);
     timeout(HELLO_TIMEOUT, stream.write_all(&answer)).await??;
     if let Some((inner, _port)) = &mut inner {
         if hello.channel == Channel::Game {

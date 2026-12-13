@@ -14,7 +14,7 @@ const MAX_COLUMNS: usize = 256;
 
 /// Lowercase hex SHA-256.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    base16ct::lower::encode_string(&Sha256::digest(bytes))
 }
 
 #[derive(Serialize)]
@@ -100,7 +100,7 @@ pub fn string_table_hash(strings: &[String]) -> String {
         h.update((value.len() as u64).to_le_bytes());
         h.update(value.as_bytes());
     }
-    format!("{:x}", h.finalize())
+    base16ct::lower::encode_string(&h.finalize())
 }
 
 pub fn decode_cache_with_limits(

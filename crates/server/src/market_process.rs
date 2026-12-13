@@ -1,6 +1,5 @@
 //! Supervise the market subprocess from the normal game-server launch.
 use anyhow::{Context, Result, ensure};
-use rsa::rand_core::{OsRng, RngCore};
 use std::{
     io::{BufRead, BufReader, Write},
     net::SocketAddr,
@@ -35,7 +34,7 @@ impl MarketProcess {
             command.creation_flags(CREATE_NO_WINDOW);
         }
         let mut secret = [0u8; 32];
-        OsRng.try_fill_bytes(&mut secret)?;
+        getrandom::fill(&mut secret)?;
         let child = command.spawn().context("Open Setup.bat to prepare the market server")?;
         let mut market = Self { child, parent_pipe: None };
         let mut pipe = market.child.stdin.take().context("Market parent pipe missing")?;

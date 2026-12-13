@@ -5,22 +5,23 @@ members = ["crates/*", "externalservices/market-server", "tools/market-seed"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100.1"
 authors = ["JohnElysian"]
 license = "LicenseRef-Crucysian-1.0"
 
 [workspace.dependencies]
 anyhow = "1"
+base16ct = { version = "1", features = ["alloc"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha2 = "0.11"
 thiserror = "2"
-toml = "0.9"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+toml = "1.2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
-rusqlite = { version = "0.41", features = ["bundled", "backup", "hooks", "trace", "functions", "fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup", "hooks", "trace", "functions", "fallible_uint"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

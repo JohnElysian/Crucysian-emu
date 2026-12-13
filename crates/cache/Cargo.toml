@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base16ct.workspace = true
 crucysian-protocol = { path = "../protocol" }
 anyhow.workspace = true
 rusqlite.workspace = true

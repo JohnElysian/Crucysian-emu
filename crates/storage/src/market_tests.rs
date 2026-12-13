@@ -1,15 +1,15 @@
 use super::*;
 use crate::item_moves::tests::{AMMO, Pilot};
 
-const STATION: u64 = 6;
-const OTHER_STATION: u64 = 61;
+pub(crate) const STATION: u64 = 6;
+pub(crate) const OTHER_STATION: u64 = 61;
 const SYSTEM: u32 = 7;
 const NEXT_SYSTEM: u32 = 71;
 const OWNER: i64 = 1_000_035;
 const TYPE: u32 = AMMO as u32;
-const NOW: u64 = 133_000_000_000_000_000;
+pub(crate) const NOW: u64 = 133_000_000_000_000_000;
 
-fn rich(pilot: &Pilot, isk: i64) -> Result<()> {
+pub(crate) fn rich(pilot: &Pilot, isk: i64) -> Result<()> {
     let character = pilot.character as i64;
     pilot.db.call(move |db| {
         let tx = db.transaction()?;
@@ -23,7 +23,7 @@ fn rich(pilot: &Pilot, isk: i64) -> Result<()> {
     })
 }
 /// Two pilots docked in one station with a market, each with money.
-fn market() -> Result<(Pilot, Pilot)> {
+pub(crate) fn market() -> Result<(Pilot, Pilot)> {
     let seller = Pilot::new()?;
     let buyer = seller.another("Buyer", 2)?;
     let region = seller.db.character_state_snapshot(1, seller.character)?.region_id;
@@ -58,12 +58,30 @@ fn order(side: Side, quantity: u32, price: i64, duration: u32) -> NewOrder {
     NewOrder { station: STATION, type_id: TYPE, quantity, price_minor: price * 100, side, min_volume: 1, duration }
 }
 fn place(pilot: &Pilot, order: NewOrder) -> Result<Traded> {
-    pilot.db.place_market_order(trader(pilot), order, |traded| {
-        Ok(Traded { type_id: traded.type_id, pilots: traded.pilots.iter().map(|p| PilotChange {
-            character: p.character, moves: MoveReceipt::default(), balance: p.balance }).collect() })
-    })
+    let receipt = pilot
+        .db
+        .place_market_order(trader(pilot), order, |traded| {
+            Ok(Traded {
+                type_id: traded.type_id,
+                quote_changed: traded.quote_changed,
+                pilots: traded
+                    .pilots
+                    .iter()
+                    .map(|p| PilotChange {
+                        character: p.character,
+                        moves: MoveReceipt::default(),
+                        balance: p.balance,
+                        margin_cancelled: p.margin_cancelled,
+                    })
+                    .collect(),
+            })
+        })?;
+    if receipt.quote_changed {
+        return Err(Error::Conflict("quoted order changed"));
+    }
+    Ok(receipt)
 }
-fn balance(pilot: &Pilot) -> Result<f64> {
+pub(crate) fn balance(pilot: &Pilot) -> Result<f64> {
     let wallet = pilot.character as i64;
     pilot.db.read(move |db| Ok(db.query_row("SELECT balance FROM wallets WHERE id=?1", [wallet], |r| r.get::<_, i64>(0))? as f64 / 100.0))
 }
@@ -196,5 +214,127 @@ fn the_seeded_book_still_sells_and_buys() -> Result<()> {
     assert_eq!((held(&seller)?, balance(&seller)?), (0, 999_000.0 + 800.0 - 8.0));
     // Nothing is left to sell, and nothing stands at this price.
     assert!(matches!(place(&seller, order(Side::Buy { range: RANGE_STATION }, 1, 9, 0)), Err(Error::Conflict(_))));
+    Ok(())
+}
+
+#[test]
+fn expiry_candidates_cannot_fill_and_a_refresh_invalidates_the_sweep() -> Result<()> {
+    for resting_bid in [false, true] {
+        let (seller, buyer) = market()?;
+        let stack = seller.grant(1, AMMO, 10, false)?;
+        let bid = Side::Buy {
+            range: RANGE_STATION,
+        };
+        let ask = Side::Sell { item: stack };
+        let (owner, side, taker, opposite) = if resting_bid {
+            (&buyer, bid, &seller, ask)
+        } else {
+            (&seller, ask, &buyer, bid)
+        };
+        place(owner, order(side, 10, 60, 1))?;
+        owner.db.call(|db| {
+            db.execute(
+                "UPDATE market_orders SET issued_at='2020-01-01T00:00:00Z'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        let [due] = owner.db.expired_market_orders()?[..] else {
+            panic!("expected one due order")
+        };
+        let wallets = (balance(&buyer)?, balance(&seller)?);
+        assert!(matches!(
+            place(taker, order(opposite, 10, 60, 0)),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!((balance(&buyer)?, balance(&seller)?), wallets);
+        assert_eq!(held(&buyer)?, 0);
+        // An edit queued between the sweep's read and its write restarts the order's term.
+        owner
+            .db
+            .modify_market_order(age(owner)?, due, 70_00, |_| Ok(()))?;
+        assert!(owner.db.expire_market_order(due, NOW)?.is_none());
+        assert_eq!(standing(owner)?.4, "open");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unfunded_bid_retires_and_refunds_once_even_when_nothing_sells() -> Result<()> {
+    let (seller, buyer) = market()?;
+    let who = buyer.character;
+    buyer.db.call(move |db| {
+        db.execute(
+            "INSERT INTO static_cache_600004 VALUES(?1,3,0.01,0.0)",
+            [MARGIN_TRADING],
+        )?;
+        db.execute(
+            "INSERT INTO items VALUES(998123456,?1,?2,?2,1)",
+            (MARGIN_TRADING, who),
+        )?;
+        db.execute("INSERT INTO item_metadata VALUES(998123456,7,1)", [])?;
+        db.execute(
+            "INSERT INTO skill_progress VALUES(998123456,?1,?2,0.0,1)",
+            (who, MARGIN_TRADING),
+        )?;
+        Ok(())
+    })?;
+    place(
+        &buyer,
+        order(
+            Side::Buy {
+                range: RANGE_STATION,
+            },
+            10,
+            120_000,
+            7,
+        ),
+    )?;
+    assert_eq!(
+        (standing(&buyer)?.3, balance(&buyer)?),
+        (900_000.0, 88_000.0)
+    );
+
+    // A missing stack or a failed publication must roll the whole operation back.
+    let offer = |item| order(Side::Sell { item }, 10, 120_000, 0);
+    assert!(matches!(place(&seller, offer(1234)), Err(Error::NotFound)));
+    let stack = seller.grant(1, AMMO, 10, false)?;
+    let failed = seller
+        .db
+        .place_market_order(trader(&seller), offer(stack), move |receipt| {
+            assert!(receipt.quote_changed);
+            assert_eq!(receipt.pilots.len(), 1);
+            let refund = &receipt.pilots[0];
+            assert!(refund.margin_cancelled);
+            assert_eq!((refund.character, refund.balance), (who, Some(98_800_000)));
+            Err::<(), _>(Error::Conflict("publication failed"))
+        });
+    assert!(matches!(failed, Err(Error::Conflict("publication failed"))));
+    assert_eq!(
+        (standing(&buyer)?.3, balance(&buyer)?),
+        (900_000.0, 88_000.0)
+    );
+
+    for _ in 0..2 {
+        assert!(matches!(
+            place(&seller, offer(stack)),
+            Err(Error::Conflict("quoted order changed"))
+        ));
+        let (_, _, _, escrow, state) = standing(&buyer)?;
+        assert_eq!(
+            (escrow, state.as_str(), balance(&buyer)?),
+            (0.0, CANCELLED, 988_000.0)
+        );
+        assert_eq!(
+            (held(&seller)?, held(&buyer)?, balance(&seller)?),
+            (10, 0, 1_000_000.0)
+        );
+        assert!(
+            seller
+                .db
+                .market_transactions(seller.character, TransactionFilter::default())?
+                .is_empty()
+        );
+    }
     Ok(())
 }

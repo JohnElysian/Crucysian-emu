@@ -36,7 +36,6 @@ use crucysian_storage::{
     },
     gm_hangar_clear::{Hangar, HangarClear},
 };
-use rsa::rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -159,7 +158,9 @@ impl SlashService {
                     None => {
                         // A uniformly random published ship.
                         let ships = catalog.published_ships();
-                        let index = (OsRng.next_u64() % ships.len().max(1) as u64) as usize;
+                        let index = (getrandom::u64().map_err(internal)?
+                            % ships.len().max(1) as u64)
+                            as usize;
                         catalog.published_ships().nth(index)
                     }
                 };
@@ -1436,7 +1437,7 @@ fn permitted(enabled: bool, roles: RoleMask) -> bool {
 fn nonce() -> std::result::Result<[u8; 16], Failure> {
     for _ in 0..16 {
         let mut value = [0; 16];
-        OsRng.try_fill_bytes(&mut value).map_err(internal)?;
+        getrandom::fill(&mut value).map_err(internal)?;
         if value != [0; 16] {
             return Ok(value);
         }
@@ -1463,7 +1464,10 @@ fn skill_operation(
     digest.update(manifest);
     digest.update(format!("{command:?}"));
     digest.update(nonce);
-    format!("slash-v1:{:x}", digest.finalize())
+    format!(
+        "slash-v1:{}",
+        base16ct::lower::encode_string(&digest.finalize())
+    )
 }
 fn notifications(
     receipt: &DevelopmentReceipt,

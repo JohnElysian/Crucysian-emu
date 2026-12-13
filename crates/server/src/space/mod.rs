@@ -54,7 +54,6 @@ use crucysian_protocol::{
 };
 use crucysian_simulation::destiny::{Ball, FLAG_INTERACTIVE, FLAG_MASSIVE, Vector};
 use crucysian_storage::{CharacterStateSnapshot, Storage, combat_checkpoint::Checkpoint, space::SpaceMove};
-use rsa::rand_core::{OsRng, RngCore};
 use statics::{SceneryTypes, StaticsCache, SystemStatics, UndockCatalog};
 use std::{
     collections::HashMap,
@@ -325,7 +324,7 @@ impl SpaceService {
                 npc_settings: self.npc_settings,
                 idle: self.idle,
                 clock: Arc::clone(&self.clock),
-                seed: OsRng.next_u64(),
+                seed: getrandom::u64()?,
                 profiles: Arc::new(ProfileWorker { space: self.me.clone(), owner: tx.downgrade() }),
                 wars: Arc::clone(&self.wars),
             },
@@ -1391,7 +1390,7 @@ fn criminal_refusal(code: &'static str, time: i64) -> Result<ServiceReply> {
 /// Three independent uniform numbers in [0, 1) from the OS generator (53 bits each).
 fn random_units() -> Result<[f64; 3]> {
     let mut bytes = [0u8; 24];
-    OsRng.try_fill_bytes(&mut bytes)?;
+    getrandom::fill(&mut bytes)?;
     let mut units = [0.0; 3];
     for (unit, chunk) in units.iter_mut().zip(bytes.chunks_exact(8)) {
         let mut word = [0u8; 8];
@@ -1400,7 +1399,9 @@ fn random_units() -> Result<[f64; 3]> {
     }
     Ok(units)
 }
-fn pick_index(length: usize) -> usize { (OsRng.next_u64() % length as u64) as usize }
+fn pick_index(length: usize) -> usize {
+    (getrandom::u64().expect("system randomness unavailable") % length as u64) as usize
+}
 
 /// Runs a reply's own commit, then tells the system the client's ballpark exists.
 struct ObserveAfterReply {

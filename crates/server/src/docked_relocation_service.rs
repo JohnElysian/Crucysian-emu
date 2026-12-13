@@ -35,7 +35,6 @@ use crucysian_storage::{
     docked_ship_transitions::BoardingPublication,
     space::{SpaceMove, SpaceTrDestination, SpaceTransitionRequest},
 };
-use rsa::rand_core::{OsRng, RngCore};
 use std::{sync::Arc, time::Duration};
 
 /// Runs on the worker right after the move commits and presence is published:
@@ -384,7 +383,7 @@ impl DockedRelocationService {
             Request::Loss { request, .. } => request.operation,
             _ => {
                 let mut operation = [0; 16];
-                OsRng.try_fill_bytes(&mut operation)?;
+                getrandom::fill(&mut operation)?;
                 operation
             }
         };

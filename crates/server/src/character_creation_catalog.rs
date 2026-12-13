@@ -324,7 +324,8 @@ impl ServiceHandler for CharacterCreationCatalog {
 
 fn verify_receipt(receipt: &[u8]) -> Result<()> {
     ensure!(
-        receipt.len() <= 64 * 1024 && format!("{:x}", Sha256::digest(receipt)) == RECEIPT_SHA,
+        receipt.len() <= 64 * 1024
+            && base16ct::lower::encode_string(&Sha256::digest(receipt)) == RECEIPT_SHA,
         "creation catalog receipt mismatch"
     );
     Ok(())
@@ -369,7 +370,7 @@ fn verify_localization(client: &Path) -> Result<()> {
     ensure!(
         bytes == meta.len()
             && file.metadata()?.len() == meta.len()
-            && format!("{:x}", digest.finalize()) == LOCALIZATION_SHA,
+            && base16ct::lower::encode_string(&digest.finalize()) == LOCALIZATION_SHA,
         "target localization archive changed"
     );
     Ok(())

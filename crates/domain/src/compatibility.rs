@@ -6,6 +6,11 @@ pub const TARGET_BUILD: u32 = 360229;
 /// That build's crypto pack (common.ini `cryptopack`).
 pub const TARGET_CRYPTO_PACK: &str = "CryptoAPI";
 
+/// The network key is a length-prefixed CryptoAPI blob (00282, 00954).
+/// The archive signing slot in Blue is separate and fixed at 1024 bits.
+pub const NETWORK_KEY_BITS: usize = 2048;
+pub const ARCHIVE_KEY_BITS: usize = 1024;
+
 pub const EXPECTED_MARSHAL_STRING_TABLE_SHA256: &str =
     "3ef833d3cadf4c2b636f26a363291bd1e29e2824a8a79ba05b95196fef45745e";
 
@@ -40,7 +45,7 @@ pub fn matches_target_marshal_table(strings: &[Vec<u8>]) -> bool {
         hash.update((value.len() as u64).to_le_bytes());
         hash.update(value);
     }
-    format!("{:x}", hash.finalize()) == EXPECTED_MARSHAL_STRING_TABLE_SHA256
+    base16ct::lower::encode_string(&hash.finalize()) == EXPECTED_MARSHAL_STRING_TABLE_SHA256
 }
 
 pub const EXPECTED_CACHE_SET_SHA256: &str =
@@ -141,7 +146,7 @@ pub fn cache_set_sha256<'a>(names: impl IntoIterator<Item = &'a str>) -> String 
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
     }
-    format!("{:x}", hash.finalize())
+    base16ct::lower::encode_string(&hash.finalize())
 }
 #[cfg(test)]
 mod tests {

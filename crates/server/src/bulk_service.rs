@@ -64,7 +64,7 @@ impl BulkBaseline {
             proof.read_installed_version()? == bytes,
             "installed bulk version changed during preparation"
         );
-        let version_sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let version_sha256 = base16ct::lower::encode_string(&Sha256::digest(&bytes));
         let mut sources = proof
             .source_receipts()
             .map(|s| BaselineSource {
@@ -219,7 +219,9 @@ fn id_list_md5(ids: &[u64]) -> Result<String> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(format!("{:x}", Md5::digest(text.as_bytes())))
+    Ok(base16ct::lower::encode_string(&Md5::digest(
+        text.as_bytes(),
+    )))
 }
 pub(crate) fn integer(value: &Value) -> Result<i64> {
     match value {
@@ -553,7 +555,7 @@ mod tests {
         assert_eq!(baseline.manifest_sha256(), proof.manifest_sha256());
         assert_eq!(
             baseline.version_sha256(),
-            format!("{:x}", Sha256::digest(proof.read_installed_version()?))
+            base16ct::lower::encode_string(&Sha256::digest(proof.read_installed_version()?))
         );
         assert!(matches!(
             db.publish_static_database(&client, &bundle, 1, 2),
@@ -976,7 +978,7 @@ mod tests {
         )?)?;
         let expected = &receipt["snapshot"]["installed_system_bulk_version"];
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
+            base16ct::lower::encode_string(&Sha256::digest(&bytes)),
             expected["sha256"].as_str().unwrap()
         );
         assert_eq!(

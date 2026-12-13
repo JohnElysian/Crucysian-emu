@@ -151,14 +151,26 @@ impl SystemTask {
         let from = self.park.ball(ship)?.position;
         let offset = sub(point, from);
         let course = normalize(offset);
-        let ends = dot(offset, offset).sqrt() - min_range;
-        let edge = self.fields.iter().filter_map(|(source, range)| {
-            let to = sub(self.park.ball(*source)?.position, from);
-            let along = dot(to, course);
-            let half = (range * range - (dot(to, to) - along * along)).max(0.0).sqrt();
-            let edge = along - half;
-            (half > 0.0 && edge > 0.0 && (edge - ends).abs() <= FIELD_PULL).then_some(edge)
-        }).min_by(f64::total_cmp)?;
-        Some(std::array::from_fn(|axis| from[axis] + course[axis] * edge))
+        let length = dot(offset, offset).sqrt();
+        // Measure from the destination. Subtracting squared AU-scale distances
+        // loses the entire width of a field, even on a direct hit.
+        let edge = self
+            .fields
+            .iter()
+            .filter_map(|(source, range)| {
+                let to = sub(self.park.ball(*source)?.position, point);
+                let along = dot(to, course);
+                let perpendicular = std::array::from_fn(|axis| to[axis] - course[axis] * along);
+                let half = (range * range - dot(perpendicular, perpendicular))
+                    .max(0.0)
+                    .sqrt();
+                let edge = along - half;
+                (half > 0.0 && edge > -length && (edge + min_range).abs() <= FIELD_PULL)
+                    .then_some(edge)
+            })
+            .min_by(f64::total_cmp)?;
+        Some(std::array::from_fn(|axis| {
+            point[axis] + course[axis] * edge
+        }))
     }
 }

@@ -200,8 +200,14 @@ struct Actor {
     corporation: i64,
     key: i64,
     for_corp: bool,
+    manages_contracts: bool,
 }
 impl Actor {
+    /// The completion dialog allows a pilot to act for a corporate party
+    /// only with the contract role (00178:2542-2547).
+    fn represents(&self, party: i64) -> bool {
+        self.character == party || (self.corporation == party && self.manages_contracts)
+    }
     fn owner(&self) -> i64 {
         if self.for_corp {
             self.corporation
@@ -226,9 +232,9 @@ fn actor(tx: &Transaction<'_>, character: i64, for_corp: bool) -> Result<Actor> 
         )
         .optional()?
         .unwrap_or(corp::FIRST_DIVISION);
-    if for_corp
-        && membership.roles.roles as i64 & (ROLE_CONTRACT_MANAGER | corp::ROLE_DIRECTOR) == 0
-    {
+    let manages_contracts =
+        membership.roles.roles as i64 & (ROLE_CONTRACT_MANAGER | corp::ROLE_DIRECTOR) != 0;
+    if for_corp && !manages_contracts {
         return Err(Error::Refused("ConNotContractManager"));
     }
     Ok(Actor {
@@ -236,6 +242,7 @@ fn actor(tx: &Transaction<'_>, character: i64, for_corp: bool) -> Result<Actor> 
         corporation,
         key,
         for_corp,
+        manages_contracts,
     })
 }
 fn station_place(tx: &Transaction<'_>, station: i64) -> Result<(i64, i64, i64)> {
@@ -282,11 +289,15 @@ struct Held {
     volume: f64,
 }
 fn read_held(tx: &Transaction<'_>, item: i64) -> Result<Held> {
-    let row = tx
+    find_held(tx, item)?.ok_or(Error::Refused("ConCannotTradeItemNotInStation"))
+}
+fn find_held(tx: &Transaction<'_>, item: i64) -> Result<Option<Held>> {
+    Ok(tx
         .prepare_cached("SELECT i.type_id,i.owner_id,i.location_id,i.quantity,m.flag_id,m.encoded_singleton,t.volume,t.groupID,g.categoryID
              FROM items i JOIN item_metadata m ON m.item_id=i.id
              JOIN static_cache_600004 t ON t.typeID=i.type_id JOIN static_cache_600002 g ON g.groupID=t.groupID
-             WHERE i.id=?1 AND NOT EXISTS(SELECT 1 FROM inventory_item_tombstones x WHERE x.item_id=i.id)")?.query_row([item],
+             WHERE i.id=?1 AND NOT EXISTS(SELECT 1 FROM inventory_item_tombstones x WHERE x.item_id=i.id)
+               AND NOT EXISTS(SELECT 1 FROM item_destructions d WHERE d.item_id=i.id)")?.query_row([item],
             |r| {
                 let (type_id, singleton, volume, group, category): (i64, i64, f64, i64, i64) =
                     (r.get(0)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?);
@@ -297,12 +308,11 @@ fn read_held(tx: &Transaction<'_>, item: i64) -> Result<Held> {
                     quantity: r.get(3)?,
                     flag: r.get(4)?,
                     singleton,
-                    volume: item_moves::unit_volume(type_id, group, category, singleton, volume),
+                    volume: item_moves::item_unit_volume(tx, item, type_id, group, category, singleton, volume)?,
                 })
             },
         )
-        .optional()?;
-    row.ok_or(Error::Refused("ConCannotTradeItemNotInStation"))
+        .optional()?)
 }
 fn row_of(
     item: i64,
@@ -439,6 +449,16 @@ fn release_items(
     } else {
         HANGAR_FLAG
     };
+    release_items_at(tx, contract, owner, station, flag, outcome)
+}
+fn release_items_at(
+    tx: &Transaction<'_>,
+    contract: i64,
+    owner: i64,
+    location: i64,
+    flag: i64,
+    outcome: &mut ContractOutcome,
+) -> Result<()> {
     let items: Vec<(i64, i64)> = {
         let mut q = tx.prepare_cached("SELECT item_id,singleton FROM player_contract_items WHERE contract_id=?1 AND in_crate=1 AND parent_id IS NULL AND item_id IS NOT NULL")?;
         let rows = q.query_map([contract], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -448,10 +468,10 @@ fn release_items(
     for (item, singleton) in items {
         let held = read_held(tx, item)?;
         item_moves::hand_over(tx, item, owner)?;
-        item_moves::set_stack(tx, item, station, held.quantity, flag, singleton)?;
+        item_moves::set_stack(tx, item, location, held.quantity, flag, singleton)?;
         receipt
             .created
-            .push(row_of(item, &held, owner, station, flag, held.quantity));
+            .push(row_of(item, &held, owner, location, flag, held.quantity));
     }
     if !receipt.created.is_empty() {
         outcome.items.push((owner, receipt));
@@ -538,6 +558,7 @@ struct Contract {
     issuer: i64,
     issuer_corp: i64,
     for_corp: bool,
+    private: bool,
     assignee: i64,
     acceptor: i64,
     issuer_key: i64,
@@ -556,6 +577,9 @@ struct Contract {
     crate_id: Option<i64>,
 }
 impl Contract {
+    fn issued_by(&self, who: &Actor) -> bool {
+        self.issuer == who.character || (self.for_corp && who.represents(self.issuer_corp))
+    }
     fn issuer_owner(&self) -> i64 {
         if self.for_corp {
             self.issuer_corp
@@ -578,7 +602,7 @@ impl Contract {
     }
 }
 fn read_contract(tx: &Transaction<'_>, contract: i64) -> Result<Contract> {
-    tx.prepare_cached("SELECT type,issuer_id,issuer_corp_id,for_corp,assignee_id,acceptor_id,issuer_wallet_key,acceptor_wallet_key,date_expired,date_accepted,num_days,start_station,end_station,price_minor,reward_minor,collateral_minor,status,deposit_minor,sales_tax_minor,crate_id FROM player_contracts WHERE contract_id=?1")?.query_row([contract],
+    tx.prepare_cached("SELECT type,issuer_id,issuer_corp_id,for_corp,assignee_id,acceptor_id,issuer_wallet_key,acceptor_wallet_key,date_expired,date_accepted,num_days,start_station,end_station,price_minor,reward_minor,collateral_minor,status,deposit_minor,sales_tax_minor,crate_id,availability FROM player_contracts WHERE contract_id=?1")?.query_row([contract],
         |r| {
             Ok(Contract {
                 kind: r.get(0)?,
@@ -601,11 +625,23 @@ fn read_contract(tx: &Transaction<'_>, contract: i64) -> Result<Contract> {
                 deposit: r.get(17)?,
                 tax: r.get(18)?,
                 crate_id: r.get(19)?,
+                private: r.get::<_, i64>(20)? != 0,
             })
         },
     )
     .optional()?
     .ok_or(Error::Refused("ConContractNotFound"))
+}
+/// Once a bid is in escrow, neither side can withdraw the auction
+/// (00178:2744-2751). Check in the same transaction as the status change.
+fn require_no_bids(tx: &Transaction<'_>, contract: i64) -> Result<()> {
+    let has_bid: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM player_contract_bids WHERE contract_id=?1)")?
+        .query_row([contract], |r| r.get(0))?;
+    if has_bid {
+        return Err(Error::Refused("ConAuctionHasBids"));
+    }
+    Ok(())
 }
 fn set_status(tx: &Transaction<'_>, contract: i64, status: i64, now: i64) -> Result<()> {
     tx.prepare_cached("UPDATE player_contracts SET status=?2,date_completed=?3 WHERE contract_id=?1")?.execute(params![contract, status, now],
@@ -636,8 +672,13 @@ fn settle_sold_auction(
     now: i64,
     outcome: &mut ContractOutcome,
 ) -> Result<()> {
-    let accounting = corp::skill_level(tx, contract.issuer, SKILL_ACCOUNTING)?;
-    let tax = sales_tax(TYPE_AUCTION, sold_minor / 100, accounting) * 100;
+    // A private auction keeps the tax exemption shown at creation (00178:1676-1679).
+    let tax = if contract.private {
+        0
+    } else {
+        let accounting = corp::skill_level(tx, contract.issuer, SKILL_ACCOUNTING)?;
+        sales_tax(TYPE_AUCTION, sold_minor / 100, accounting) * 100
+    };
     // The row records the tax actually due, not the estimate made at creation.
     tx.prepare_cached("UPDATE player_contracts SET sales_tax_minor=?2 WHERE contract_id=?1")?.execute(params![id, tax],
     )?;
@@ -912,12 +953,7 @@ impl Storage {
             if !matches!(found.status, STATUS_OUTSTANDING | STATUS_REJECTED) {
                 return Err(Error::Refused("ConContractNotOutstanding"));
             }
-            let bids: i64 = tx.prepare_cached("SELECT count(*) FROM player_contract_bids WHERE contract_id=?1")?.query_row([contract],
-                |r| r.get(0),
-            )?;
-            if bids > 0 {
-                return Err(Error::Refused("ConAuctionHasBids"));
-            }
+            require_no_bids(tx, contract)?;
             let mut outcome = ContractOutcome {
                 contract,
                 issuer: found.issuer,
@@ -967,12 +1003,14 @@ impl Storage {
         self.contract_edit(move |tx| {
             let found = read_contract(tx, contract)?;
             let who = actor(tx, character, false)?;
-            let mine = [character, who.corporation];
             let mut outcome = ContractOutcome { contract, issuer: found.issuer, acceptor: found.acceptor, ..Default::default() };
             match status {
                 STATUS_REJECTED => {
-                    if found.status != STATUS_OUTSTANDING || !mine.contains(&found.assignee) {
+                    if found.status != STATUS_OUTSTANDING || !who.represents(found.assignee) {
                         return Err(Error::Refused("ConNotYourContract"));
+                    }
+                    if found.kind == TYPE_AUCTION {
+                        require_no_bids(tx, contract)?;
                     }
                     set_status(tx, contract, STATUS_REJECTED, now)?;
                     outcome.notices.push(("OnContractRejected", found.issuer));
@@ -981,7 +1019,7 @@ impl Storage {
                     if found.status != STATUS_IN_PROGRESS || found.kind != TYPE_COURIER {
                         return Err(Error::Refused("ConContractNotInProgress"));
                     }
-                    if !mine.contains(&found.acceptor) {
+                    if !who.represents(found.acceptor) {
                         return Err(Error::Refused("ConNotYourContract"));
                     }
                     let crate_id = found.crate_id.ok_or(Error::Refused("ConCrateNotFound"))?;
@@ -1014,8 +1052,8 @@ impl Storage {
                         return Err(Error::Refused("ConContractNotInProgress"));
                     }
                     let overdue = now > found.accepted + DAY * found.days;
-                    let issuer_side = [found.issuer, found.issuer_corp].iter().any(|side| mine.contains(side));
-                    if !mine.contains(&found.acceptor) && !(issuer_side && overdue) {
+                    let acceptor_side = who.represents(found.acceptor);
+                    if !(acceptor_side || (overdue && found.issued_by(&who))) {
                         return Err(Error::Refused("ConNotYourContract"));
                     }
                     // The courier forfeits the collateral and keeps the goods.
@@ -1023,7 +1061,7 @@ impl Storage {
                     pay(tx, Payer::Escrow, found.issuer_payer(), REF_REWARD_REFUND, found.reward, contract, character, now, &mut outcome)?;
                     pay(tx, Payer::Escrow, found.issuer_payer(), REF_DEPOSIT_REFUND, found.deposit, contract, character, now, &mut outcome)?;
                     if let Some(crate_id) = found.crate_id
-                        && let Ok(held) = read_held(tx, crate_id)
+                        && let Some(held) = find_held(tx, crate_id)?
                     {
                         let mut gone = MoveReceipt::default();
                         item_moves::set_stack(tx, crate_id, RETIRED_LOCATION, 1, 0, 1)?;
@@ -1034,10 +1072,10 @@ impl Storage {
                             from_owner: held.owner as u64,
                         });
                         outcome.items.push((held.owner, gone));
-                        release_items(tx, contract, found.acceptor, held.location, crucysian_domain::ids::is_player_organisation(found.acceptor), &mut outcome)?;
+                        release_items_at(tx, contract, found.acceptor, held.location, held.flag, &mut outcome)?;
                     }
                     set_status(tx, contract, STATUS_FAILED, now)?;
-                    outcome.notices.push(("OnContractFailed", if mine.contains(&found.acceptor) { found.issuer } else { found.acceptor }));
+                    outcome.notices.push(("OnContractFailed", if acceptor_side { found.issuer } else { found.acceptor }));
                 }
                 _ => return Err(Error::Invalid("contract completion status")),
             }
@@ -1071,10 +1109,17 @@ impl Storage {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let floor = high.map_or(found.price, |(_, amount, _)| amount + (amount / 20).max(100));
+            // The 360229 bid form uses 10% of the opening price in whole ISK,
+            // with a minimum increment of 1,000 ISK (00178:479-489).
+            let increment = (found.price / 1_000 * 100).max(100_000);
+            let mut next_bid = high.map_or(0, |(_, amount, _)| amount).saturating_add(increment);
+            if found.collateral > 0 {
+                next_bid = next_bid.min(found.collateral);
+            }
+            let floor = found.price.max(next_bid);
             let buyout = found.collateral > 0 && bid_minor >= found.collateral;
             let bid_minor = if buyout { found.collateral } else { bid_minor };
-            if !buyout && bid_minor < floor {
+            if bid_minor < floor {
                 return Ok(Err(floor));
             }
             let mut outcome = ContractOutcome { contract, issuer: found.issuer, acceptor: who.owner(), ..Default::default() };
@@ -1128,7 +1173,7 @@ impl Storage {
             };
             let mut outcome = ContractOutcome { contract, issuer: found.issuer, acceptor: winner, ..Default::default() };
             let next = if is_issuer {
-                if ![found.issuer, found.issuer_corp].iter().any(|side| [character, who.corporation].contains(side)) {
+                if !found.issued_by(&who) {
                     return Err(Error::Refused("ConNotYourContract"));
                 }
                 match found.status {
@@ -1137,7 +1182,7 @@ impl Storage {
                     _ => return Err(Error::Refused("ConAuctionAlreadyClaimed")),
                 }
             } else {
-                if ![character, who.corporation].contains(&winner) {
+                if !who.represents(winner) {
                     return Err(Error::Refused("ConNotYourContract"));
                 }
                 match found.status {
@@ -1276,7 +1321,11 @@ pub mod queries {
     pub const CONTRACT_ITEMS: &str = "SELECT item_id,type_id,quantity,in_crate,parent_id,flag_id,CASE WHEN singleton=2 THEN 1 ELSE 0 END,NULL,NULL,NULL,NULL FROM player_contract_items WHERE contract_id=?1 ORDER BY line";
     pub const CONTRACT_BIDS: &str = "SELECT amount_minor/100.0,bidder_id FROM player_contract_bids WHERE contract_id=?1 ORDER BY amount_minor DESC";
     pub const ASSIGNED_TO: &str = "SELECT contract_id,issuer_id FROM player_contracts WHERE status=0 AND assignee_id IN (?1,?2) AND date_expired>?3";
-    pub const NEEDS_ATTENTION: &str = "SELECT contract_id,for_corp FROM player_contracts WHERE issuer_id=?1 AND ((status=0 AND date_expired<=?2) OR status=6 OR (status=1 AND ?2>date_accepted+num_days*864000000000)) AND NOT EXISTS(SELECT 1 FROM player_contract_dismissed d WHERE d.contract_id=contract_id AND d.owner_id=?1)";
+    pub const NEEDS_ATTENTION: &str = "SELECT c.contract_id,c.for_corp FROM player_contracts c
+        WHERE c.issuer_id=?1 AND ((c.status=0 AND c.date_expired<=?2) OR c.status=6
+            OR (c.status=1 AND ?2>c.date_accepted+c.num_days*864000000000))
+        AND NOT EXISTS(SELECT 1 FROM player_contract_dismissed d WHERE d.contract_id=c.contract_id
+            AND d.owner_id=CASE WHEN c.for_corp THEN c.issuer_corp_id ELSE c.issuer_id END)";
     pub const IN_PROGRESS: &str = "SELECT contract_id,start_station,end_station,date_accepted+num_days*864000000000 FROM player_contracts WHERE status=1 AND type=3 AND acceptor_id=?1";
     pub const OUTSTANDING_FOR: &str = "SELECT issuer_id,issuer_corp_id,assignee_id,type FROM player_contracts WHERE status=0 AND assignee_id IN (?1,?2) AND date_expired>?3";
     // Both UI counts and creation use the same outstanding/internal classification.
@@ -1295,6 +1344,10 @@ pub mod queries {
     pub const COURIER_FOR_CRATE: &str =
         "SELECT contract_id FROM player_contracts WHERE crate_id=?1";
 }
+
+#[cfg(test)]
+#[path = "contract_settlement_tests.rs"]
+mod settlement_tests;
 
 #[cfg(test)]
 mod tests {

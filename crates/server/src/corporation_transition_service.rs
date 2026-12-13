@@ -17,7 +17,6 @@ use crucysian_storage::{Storage, CharacterPublicationGuard,
     character_publication::TransitionPublication,
     corporation_transitions::{MembershipRequest, MembershipBefore},
     character_services::CurrentMembership};
-use rsa::rand_core::{RngCore, OsRng};
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
@@ -113,9 +112,13 @@ impl CorporationTransitions {
             }
         }
         let control = session.character_control().begin_ship_switch(&selected)?;
-        let mut operation = [0u8;16]; OsRng.try_fill_bytes(&mut operation)?;
-        let request = MembershipRequest { operation, account_id: current.account_id,
-            character_id: current.character_id, expected_context_revision: current.context_revision,
+        let mut operation = [0u8; 16];
+        getrandom::fill(&mut operation)?;
+        let request = MembershipRequest {
+            operation,
+            account_id: current.account_id,
+            character_id: current.character_id,
+            expected_context_revision: current.context_revision,
             expected_data_revision: current.data_revision,
             destination_corporation_id: destination, now_filetime: filetime_now()? };
         let (sid, client, account, proxy) = (session.session_id(), session.client_id(),

@@ -7,7 +7,6 @@
 use crate::crypto::{NetworkIdentity, SessionCipher};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crucysian_protocol::{Graph, Limits, NodeId, Value, decode, encode_legacy, resolve_bytes};
-use rsa::rand_core::{OsRng, RngCore};
 use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -250,27 +249,9 @@ fn compact_size(out: &mut Vec<u8>, n: usize) -> Result<()> {
 /// Encode one Python-2 byte string as native v0 Blue marshal data (no aliases).
 /// Unlike the generic encoder this emits no shared-object flags for unique values.
 pub fn marshal_unique_bytes(data: &[u8], table: &[Vec<u8>]) -> Result<Vec<u8>> {
-    ensure!(data.len() <= MAX_PACKET, "marshal value too large");
-    ensure!(table.len() <= 255, "string table too large");
-    let mut out = vec![0x7e, 0, 0, 0, 0];
-    match data.len() {
-        0 => out.push(14),
-        1 => {
-            out.push(15);
-            out.push(data[0])
-        }
-        _ => {
-            if let Some(index) = table.iter().position(|x| x == data) {
-                out.push(17);
-                out.push(u8::try_from(index + 1)?)
-            } else {
-                out.push(19);
-                compact_size(&mut out, data.len())?;
-                out.extend_from_slice(data)
-            }
-        }
-    }
-    Ok(out)
+    Ok(crucysian_protocol::encode_legacy_bytes(
+        data, table, MAX_PACKET,
+    )?)
 }
 /// `macho.CryptoHash(value)` hashes `blue.marshal.Save((value,))` with SHA-1.
 pub fn crypto_hash_bytes(data: &[u8], table: &[Vec<u8>]) -> Result<[u8; 20]> {
@@ -663,12 +644,11 @@ impl<'a> GpsHandshake<'a> {
             "invalid marshal string table"
         );
         let blob = identity.public_key_blob()?;
+        let bits = crucysian_domain::compatibility::NETWORK_KEY_BITS;
         ensure!(
-            blob.len() == 84
-                && blob[..16]
-                    == [
-                        6, 2, 0, 0, 0, 0xa4, 0, 0, b'R', b'S', b'A', b'1', 0, 2, 0, 0
-                    ],
+            blob.len() == 20 + bits / 8
+                && blob[..12] == [6, 2, 0, 0, 0, 0xa4, 0, 0, b'R', b'S', b'A', b'1']
+                && blob[12..16] == (bits as u32).to_le_bytes(),
             "invalid network public key"
         );
         let key_version = crypto_hash_bytes(&blob, table)?;
@@ -973,9 +953,7 @@ impl<'a> GpsHandshake<'a> {
             .client_challenge
             .ok_or_else(|| anyhow!("missing client challenge"))?;
         let mut random = [0u8; CHALLENGE];
-        OsRng
-            .try_fill_bytes(&mut random)
-            .map_err(|_| anyhow!("secure random generation failed"))?;
+        getrandom::fill(&mut random).map_err(|_| anyhow!("secure random generation failed"))?;
         let response_hash = crypto_hash_bytes(&challenge, self.table)?;
         let packed = marshal_unique_bytes(self.settings.version_proof.marshal()?, self.table)?;
         let signature = self.identity.sign_marshaled(&packed)?;
@@ -1435,18 +1413,12 @@ pub(crate) fn transport_closed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::handshake_fixture as fixture;
     use rsa::{
-        BigUint, RsaPrivateKey, RsaPublicKey,
+        BoxedUint, PublicKey,
         pkcs1v15::{Signature, VerifyingKey},
-        pkcs8::{EncodePrivateKey, LineEnding},
         signature::Verifier,
     };
-    use std::{
-        fs,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
     fn unhex(s: &str) -> Vec<u8> {
         s.as_bytes()
             .as_chunks::<2>()
@@ -1454,31 +1426,6 @@ mod tests {
             .iter()
             .map(|v| u8::from_str_radix(std::str::from_utf8(v).unwrap(), 16).unwrap())
             .collect()
-    }
-    fn fixture() -> (NetworkIdentity, Vec<u8>) {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../fixtures/cryptoapi-disposable.json")).unwrap();
-        let blob = unhex(fixture["private_blob"].as_str().unwrap());
-        let size = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize / 8;
-        let n = BigUint::from_bytes_le(&blob[20..20 + size]);
-        let e = BigUint::from(u32::from_le_bytes(blob[16..20].try_into().unwrap()));
-        let p = BigUint::from_bytes_le(&blob[20 + size..20 + size + size / 2]);
-        let q = BigUint::from_bytes_le(&blob[20 + size + size / 2..20 + 2 * size]);
-        let d = BigUint::from_bytes_le(&blob[20 + size * 7 / 2..20 + size * 9 / 2]);
-        let key = RsaPrivateKey::from_components(n, e, d, vec![p, q]).unwrap();
-        let name = format!(
-            "crucysian-gps-fixture-{}-{}",
-            std::process::id(),
-            FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        fs::write(&path, key.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
-        let identity = NetworkIdentity::load(&path).unwrap();
-        fs::remove_file(path).unwrap();
-        (
-            identity,
-            unhex(fixture["session_simpleblob"].as_str().unwrap()),
-        )
     }
     fn table() -> Vec<Vec<u8>> {
         let mut v: Vec<Vec<u8>> = (0..195)
@@ -1659,9 +1606,9 @@ mod tests {
             READ_ONLY_VERSION_PROOF
         );
         let blob = identity.public_key_blob().unwrap();
-        let n = BigUint::from_bytes_le(&blob[20..]);
-        let e = BigUint::from(u32::from_le_bytes(blob[16..20].try_into().unwrap()));
-        let public = RsaPublicKey::new(n, e).unwrap();
+        let n = BoxedUint::from_le_slice_vartime(&blob[20..]);
+        let e = BoxedUint::from(u32::from_le_bytes(blob[16..20].try_into().unwrap()));
+        let public = PublicKey::new(n, e).unwrap();
         let mut signature = sig.to_vec();
         signature.reverse();
         let signature = Signature::try_from(signature.as_slice()).unwrap();

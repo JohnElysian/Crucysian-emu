@@ -10,7 +10,6 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crucysian_cache::native_bulk::NativeRowset;
 use crucysian_protocol::{Limits, Value, rpc::ServiceRequest};
-use rsa::rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -115,8 +114,7 @@ impl BulkTransfers {
         let claim = Arc::new(TransferClaim(Arc::clone(&baseline.transfer_claim)));
         let proof = baseline.proof()?;
         let mut identity_secret = [0u8; 32];
-        OsRng
-            .try_fill_bytes(&mut identity_secret)
+        getrandom::fill(&mut identity_secret)
             .map_err(|_| anyhow!("transfer identity entropy failed"))?;
         let mut plan = Vec::with_capacity(baseline.sources().len());
         // Reserve room for the enclosing changes dictionary and RPC tuple.
@@ -381,7 +379,7 @@ impl BulkTransfers {
         let new_id = if method == b"GetFullFiles" {
             let nonce = self
                 .next_identity
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| anyhow!("transfer identity space exhausted"))?;
             let mut hash = Sha256::new();
             hash.update(self.identity_secret);

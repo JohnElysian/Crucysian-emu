@@ -1011,22 +1011,20 @@ fn run(session: &str, terminal_queued: &mut bool, listen: bool) -> io::Result<()
     if ack_rx.try_recv().is_err() {
         stats.live_error.store(true, Ordering::Release);
         let slot = stats.file_slot.load(Ordering::Relaxed) as usize;
-        if let Some(correction_dir) = correction_dir
-            && let Ok(mut file) =
-                Rolling::open_at(correction_dir, Arc::clone(&stats), session, slot)
-            && let Ok(line) = serde_json::to_vec(&status(
-                "stopped",
-                Some("Live terminal output was not acknowledged; delivery is uncertain".into()),
-                &stats,
-                session,
-            ))
-        {
-            let _ = file.write(&line);
-            let _ = file.file.flush();
-        }
-        return Err(io::Error::other(
-            "live terminal output was not acknowledged",
-        ));
+        // In file capture mode the live pipe is best effort. Require a flushed
+        // uncertainty marker before accepting the capture. --reliable-live still
+        // fails on any live_error below, as does a missing sole output here.
+        let dir = correction_dir
+            .ok_or_else(|| io::Error::other("live terminal output was not acknowledged"))?;
+        let mut file = Rolling::open_at(dir, Arc::clone(&stats), session, slot)?;
+        let line = serde_json::to_vec(&status(
+            "stopped",
+            Some("Live terminal output was not acknowledged; delivery is uncertain".into()),
+            &stats,
+            session,
+        ))?;
+        file.write(&line)?;
+        file.file.flush()?;
     }
     if stats.file_error.load(Ordering::Acquire) {
         return Err(io::Error::other("private log file output failed"));

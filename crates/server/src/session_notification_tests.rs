@@ -99,8 +99,7 @@ pub(super) fn sequence(bytes: &[u8]) -> Result<i64> {
 }
 #[tokio::test]
 async fn final_socket_write_completes_receipt_and_revocation_aborts_it() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (server_cipher, client_cipher) = super::tests::cipher_pair(dir.path());
+    let (server_cipher, client_cipher) = super::tests::cipher_pair();
     let hub = OutboundHub::new(42, 1, Arc::from([]), Limits::default())?;
     let identity = OutboundIdentity {
         session_id: 1,

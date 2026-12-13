@@ -140,7 +140,7 @@ pub(crate) struct ShipEntry {
     pub context_revision: u64,
     pub aggression: Vec<crucysian_storage::aggression::Aggression>,
     /// The pilots its pilot may kill.
-    pub kill_rights: Vec<u64>,
+    pub kill_rights: Vec<crucysian_storage::killrights::KillRight>,
     pub standings: crucysian_storage::standings::EmpireStandings,
     /// Its combat seat: profile, capacitor, shield and damage.
     pub seat: SeatEntry,
@@ -2961,6 +2961,39 @@ mod tests {
     }
 
     #[test]
+    fn kill_rights_keep_the_issue_time_and_expire_while_flying() -> Result<()> {
+        use crucysian_storage::killrights::{KILL_RIGHT_LIFETIME, KillRight, KillRightChange};
+        let (mut task, _, jobs) = policed();
+        for (ship, character, x) in [(1001, 1, 12_000.0), (1002, 2, 13_000.0)] {
+            let at = near_gate(&task, [x, 0.0, 0.0]);
+            pilot(&mut task, ship, character, at);
+        }
+        task.tick();
+        let now = crucysian_domain::clock::filetime_now()?;
+        let right = KillRight {
+            counterpart_character_id: 2,
+            issued_filetime: now - 1,
+        };
+        task.restore_kill_rights(1, vec![right]);
+        assert_eq!(task.kill_rights_of(1), [right]);
+        // The transfer snapshot and a live grant both retain their original expiry.
+        let old = now - KILL_RIGHT_LIFETIME;
+        task.handle(Command::KillRightChanged {
+            change: KillRightChange {
+                set: true,
+                holder: 1,
+                target: 2,
+                at: old,
+            },
+        });
+        assert!(task.kill_rights_of(1).is_empty());
+        task.offensive_activation(1001, 1002);
+        assert!(task.criminal(1));
+        assert_eq!(jobs.4.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn a_crime_costs_security_status_once_a_fight_and_again_for_the_kill() -> Result<()> {
         use crate::space::npc::CONCORD;
         let (mut task, sent, jobs) = policed();
@@ -2989,15 +3022,22 @@ mod tests {
             let at = near_gate(&task, [x, 0.0, 0.0]);
             pilot(&mut task, ship, character, at);
         }
-        let right = |set| crucysian_storage::killrights::KillRightChange { set, at: 1, holder: 3, target: 4 };
-        task.handle(Command::KillRightChanged { change: right(true) });
+        let now = crucysian_domain::clock::filetime_now()?;
+        let right = |set| crucysian_storage::killrights::KillRightChange {
+            set,
+            at: now,
+            holder: 3,
+            target: 4,
+        };
+        task.handle(Command::KillRightChanged {
+            change: right(true),
+        });
         task.offensive_activation(1003, 1004);
         assert!(!task.criminal(3) && charged().len() == 3);
         task.handle(Command::KillRightChanged { change: right(false) });
         task.offensive_activation(1003, 1004);
         assert!(task.criminal(3) && charged().len() == 4);
         // So does a declared war once it is a day old, and faction warfare.
-        let now = crucysian_domain::clock::filetime_now()?;
         let mut enlist = |ship: u64, character, corporation, faction| {
             let at = near_gate(&task, [14_000.0, ship as f64, 0.0]);
             let mut joining = entry(ship, character, at);

@@ -19,7 +19,7 @@
 //!                  [--threads 4] [--linger 5] [--capture <ndjson>] [--config <toml>]
 //!   login_rush inspect <capture.ndjson>
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use crucysian_protocol::{
     DbCell, Graph, Limits, NodeId, Value, dbrow_cells, decode, encode_legacy, push, resolve_bytes,
     unpack_macho,
@@ -29,10 +29,7 @@ use crucysian_server::{
     gps::{crypto_hash_bytes, crypto_hash_casefold_unicode},
     rush_seed,
 };
-use rsa::{
-    BigUint, Pkcs1v15Encrypt, RsaPublicKey,
-    rand_core::{OsRng, RngCore},
-};
+use rsa::{BoxedUint, PublicKey};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -191,7 +188,7 @@ fn latest_capture() -> Result<PathBuf> {
 struct Rush {
     addr: SocketAddr,
     table: Vec<Vec<u8>>,
-    public: RsaPublicKey,
+    public: PublicKey,
     key_version: [u8; 20],
     plan: Plan,
     counts: Counts,
@@ -256,9 +253,9 @@ fn run(args: &[String]) -> Result<()> {
     let keys = o.keys.clone().unwrap_or_else(|| o.config.with_file_name("crypto"));
     let blob = NetworkIdentity::load(&keys.join("server-private-key.pk8.pem"))?.public_key_blob()?;
     let key_version = crypto_hash_bytes(&blob, &table)?;
-    let public = RsaPublicKey::new(
-        BigUint::from_bytes_le(&blob[20..84]),
-        BigUint::from(u32::from_le_bytes(blob[16..20].try_into()?)),
+    let public = PublicKey::new(
+        BoxedUint::from_le_slice_vartime(&blob[20..]),
+        BoxedUint::from(u32::from_le_bytes(blob[16..20].try_into()?)),
     )?;
     let capture = match &o.capture {
         Some(path) => path.clone(),
@@ -537,7 +534,7 @@ async fn fly(
     write_frame(&mut write, &compatibility()?).await?;
     write_frame(&mut write, &vip_key(&username)?).await?;
     let mut key = [0u8; 24];
-    OsRng.fill_bytes(&mut key);
+    getrandom::fill(&mut key)?;
     write_frame(&mut write, &crypto_context(&context.key_version, &wrap_key(&context.public, &key)?)?).await?;
     let accepted = next_frame(&mut read, signals).await?;
     ensure!(
@@ -547,7 +544,7 @@ async fn fly(
     );
     let cipher = Tdes(key);
     let mut challenge = [0u8; 64];
-    OsRng.fill_bytes(&mut challenge);
+    getrandom::fill(&mut challenge)?;
     write_frame(&mut write, &cipher.encrypt(&credentials(&challenge, &username, None)?)).await?;
     let mode = cipher.open(&next_frame(&mut read, signals).await?)?;
     ensure!(
@@ -962,18 +959,18 @@ impl Tdes {
     fn encrypt(&self, plain: &[u8]) -> Vec<u8> {
         cbc::Encryptor::<des::TdesEde3>::new_from_slices(&self.0, &[0; 8])
             .expect("24-byte key")
-            .encrypt_padded_vec_mut::<Pkcs7>(plain)
+            .encrypt_padded_vec::<Pkcs7>(plain)
     }
     fn open(&self, encrypted: &[u8]) -> Result<Vec<u8>> {
         let plain = cbc::Decryptor::<des::TdesEde3>::new_from_slices(&self.0, &[0; 8])
             .map_err(|_| anyhow!("session key"))?
-            .decrypt_padded_vec_mut::<Pkcs7>(encrypted)
+            .decrypt_padded_vec::<Pkcs7>(encrypted)
             .map_err(|_| anyhow!("undecryptable frame"))?;
         Ok(unpack_macho(&plain, MAX_FRAME)?)
     }
 }
-fn wrap_key(public: &RsaPublicKey, key: &[u8; 24]) -> Result<Vec<u8>> {
-    let mut encrypted = public.encrypt(&mut OsRng, Pkcs1v15Encrypt, key)?;
+fn wrap_key(public: &PublicKey, key: &[u8; 24]) -> Result<Vec<u8>> {
+    let mut encrypted = public.pkcs1v15_encrypt(key)?;
     encrypted.reverse();
     let mut blob = SESSION_KEY_HEADER.to_vec();
     blob.extend(encrypted);

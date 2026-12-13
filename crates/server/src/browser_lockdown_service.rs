@@ -50,7 +50,7 @@ impl BrowserLockdownService {
         let (list, representation) = local_whitelist(&site);
         // Client hashes Python 2 str(list). The util.Row repr is defined in the target source.
         let hash = scalar(Value::Bytes(
-            format!("{:x}", Md5::digest(representation.as_bytes())).into_bytes(),
+            base16ct::lower::encode_string(&Md5::digest(representation.as_bytes())).into_bytes(),
         ));
         let lockdown = scalar(Value::Bool(true));
         let home = scalar(Value::Bytes(home.into_bytes()));
@@ -152,7 +152,7 @@ mod tests {
             "[<Row siteUrl:'http://127.0.0.1:26001/*',siteFlag:2>]"
         );
         assert_eq!(
-            format!("{:x}", Md5::digest(repr.as_bytes())),
+            base16ct::lower::encode_string(&Md5::digest(repr.as_bytes())),
             "da03cc8af77e02234769a4043d07597e"
         );
         let graph = decode(

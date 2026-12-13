@@ -1701,7 +1701,7 @@ impl Drop for CharacterControlSession {
                         // cleanup, so readers never observe a finished empty gate.
                         if gate
                             .state
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                                 (value & GATE_PHASE_MASK == GATE_CLAIMED)
                                     .then(|| value + GATE_CLEANUP)
                             })

@@ -321,29 +321,43 @@ impl MarketService {
                 let prepare = move |traded: &Traded| {
                     let mut told = Vec::with_capacity(traded.pilots.len());
                     for pilot in &traded.pilots {
-                        let events = trade_events(traded, pilot, reason, &descriptor, &types, limits)
-                            .map_err(|error| StorageError::Integrity(format!("Market event: {error}")))?;
+                        let reason = if pilot.margin_cancelled {
+                            ORDER_CANCELLED
+                        } else {
+                            reason
+                        };
+                        let events =
+                            trade_events(traded, pilot, reason, &descriptor, &types, limits)
+                                .map_err(|error| {
+                                    StorageError::Integrity(format!("Market event: {error}"))
+                                })?;
                         told.push((pilot.character, events));
                     }
-                    // The pilot acting comes first, and must hear of it.
+                    // A zero-fill seller gets the stale quote reply, never an order event.
+                    if traded.quote_changed {
+                        return Ok((None, told));
+                    }
                     let (_, own) = told.remove(0);
                     let reserved = telling
                         .reserve_selected_at(identity, selected, &own)
                         .map_err(|_| StorageError::Conflict("market publication unavailable"))?;
-                    Ok((reserved, told))
+                    Ok((Some(reserved), told))
                 };
                 let done = match act {
                     Act::Place(order) => db.place_market_order(trader, order, prepare),
                     Act::Modify { order, price_minor } => db.modify_market_order(trader, order, price_minor, prepare),
                     Act::Cancel { order } => db.cancel_market_order(trader, order, prepare),
                 };
-                done.map(|(reserved, told)| {
-                    reserved.commit();
+                done.and_then(|(reserved, told)| {
+                    let result = reserved
+                        .ok_or(StorageError::Conflict("quoted order changed"))
+                        .map(|publication| publication.commit());
                     for (character, events) in told {
                         for event in events {
                             hub.notify_online(&[character], &event);
                         }
                     }
+                    result
                 })
             })?
             .await?;

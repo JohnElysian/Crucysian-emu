@@ -144,9 +144,16 @@ fn return_offers(tx: &Transaction<'_>, container: i64, session: &Session) -> Res
     tx.prepare_cached("DELETE FROM trade_sessions WHERE container_id=?1")?.execute([container])?;
     Ok(receipt)
 }
-/// A move back out of a trade window: the goods leave the offer, and both sides have to
-/// look again. `None` when the place is no trade at all.
-pub(crate) fn withdrawn_from(tx: &Transaction<'_>, location: i64, item: i64, character: i64, owner: i64) -> Result<Option<(i64, [i64; 2])>> {
+/// Withdrawing any quantity invalidates both acceptances. A partial move or
+/// merge leaves the original item ID in the window for settlement or return.
+pub(crate) fn withdrawn_from(
+    tx: &Transaction<'_>,
+    location: i64,
+    item: i64,
+    character: i64,
+    owner: i64,
+    whole: bool,
+) -> Result<Option<(i64, [i64; 2])>> {
     let on_offer: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM trade_items WHERE item_id=?1 AND container_id=?2)")?.query_row(params![item, location], |r| r.get(0))?;
     if !on_offer {
         return Ok(None);
@@ -155,7 +162,10 @@ pub(crate) fn withdrawn_from(tx: &Transaction<'_>, location: i64, item: i64, cha
         return Err(Error::NotFound);
     }
     let session = read_session(tx, location)?;
-    tx.prepare_cached("DELETE FROM trade_items WHERE item_id=?1")?.execute([item])?;
+    if whole {
+        tx.prepare_cached("DELETE FROM trade_items WHERE item_id=?1")?
+            .execute([item])?;
+    }
     clear_accepts(tx, location)?;
     Ok(Some((location, session.traders)))
 }
@@ -380,5 +390,89 @@ impl Storage {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item_moves::{
+        ItemMerge, MoveTarget,
+        tests::{AMMO, Pilot},
+    };
+
+    #[test]
+    fn partial_trade_withdrawal_returns_the_remainder_on_abort_or_restart() -> Result<()> {
+        for restart in [false, true] {
+            let pilot = Pilot::new()?;
+            let other = pilot.another("Buyer", 2)?;
+            let owner = pilot.character as i64;
+            let trade = pilot.db.begin_trade(owner, other.character as i64, 6)?;
+            let stack = pilot.grant(1, AMMO, 100, false)?;
+            pilot.db.trade_add(
+                owner,
+                trade,
+                vec![(stack as i64, None)],
+                6,
+                pilot.ship as i64,
+            )?;
+            let withdrawn = pilot.move_to(MoveTarget::Hangar, stack, Some(25))?;
+            assert_eq!(withdrawn.created[0].item.quantity, 25);
+            assert_eq!(pilot.row(stack)?, (trade, 75, HANGAR_FLAG));
+            drop(other);
+            let pilot = if restart {
+                let pilot = pilot.restarted()?;
+                pilot.db.close_trades_of(None)?;
+                pilot
+            } else {
+                pilot.db.trade_abort(owner, trade)?;
+                pilot
+            };
+            assert_eq!(pilot.row(stack)?, (6, 75, HANGAR_FLAG));
+            assert_eq!(
+                pilot.row(withdrawn.created[0].item.id)?,
+                (6, 25, HANGAR_FLAG)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merging_part_of_an_offer_requires_fresh_acceptance_and_trades_only_the_rest() -> Result<()> {
+        let seller = Pilot::new()?;
+        let buyer = seller.another("Buyer", 2)?;
+        let (a, b) = (seller.character as i64, buyer.character as i64);
+        let trade = seller.db.begin_trade(a, b, 6)?;
+        let offered = seller.grant(1, AMMO, 100, false)?;
+        let kept = seller.grant(2, AMMO, 10, false)?;
+        seller.db.trade_add(
+            a,
+            trade,
+            vec![(offered as i64, None)],
+            6,
+            seller.ship as i64,
+        )?;
+        seller.db.trade_toggle(b, trade, true, false, 1)?;
+        let merged = seller.db.merge_items(
+            seller.request,
+            MoveTarget::Hangar,
+            trade as u64,
+            vec![ItemMerge {
+                source_id: offered,
+                destination_id: kept,
+                quantity: 25,
+            }],
+            |_| Ok(()),
+        )?;
+        assert_eq!(merged.receipt.trade_reset, Some((trade, [a, b])));
+        let first = seller.db.trade_toggle(a, trade, true, false, 2)?;
+        assert!(!first.completed);
+        assert_eq!(first.accept, [true, false]);
+        assert!(seller.db.trade_toggle(b, trade, true, false, 3)?.completed);
+        assert_eq!(seller.row(kept)?, (6, 35, HANGAR_FLAG));
+        assert_eq!(seller.owner(kept)?, seller.character);
+        assert_eq!(buyer.row(offered)?, (6, 75, HANGAR_FLAG));
+        assert_eq!(buyer.owner(offered)?, buyer.character);
+        Ok(())
     }
 }

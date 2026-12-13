@@ -8,7 +8,7 @@ use crucysian_domain::{ids::is_player_corporation, security::displayed_tenths};
 use crucysian_simulation::{destiny::{AU, Vector}, recharge::SimTime100ns};
 use crucysian_storage::{
     aggression::{Aggression, AGGRESSION_WINDOW}, character_histories::SecurityLoss, docked_capsule::CAPSULE_TYPE,
-    killrights::KillRightChange,
+    killrights::{KillRight, KillRightChange},
 };
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
@@ -39,8 +39,8 @@ pub(super) struct Law {
     expiry: BTreeMap<u64, i64>,
     changed: BTreeSet<u64>,
     responses: BTreeMap<u64, Response>,
-    /// The pilots each pilot here holds a right to kill.
-    kill_rights: BTreeMap<u64, BTreeSet<u64>>,
+    /// Holder, target and original issue time. These expire on wall time, even in flight.
+    kill_rights: BTreeMap<u64, BTreeMap<u64, KillRight>>,
     /// The last unlawful attack of each pilot on each victim here.
     crimes: BTreeMap<(u64, u64), i64>,
 }
@@ -115,18 +115,47 @@ impl SystemTask {
         self.queue_expiry(character);
         self.law.changed.insert(character);
     }
-    pub(super) fn restore_kill_rights(&mut self, character: u64, targets: Vec<u64>) {
-        if targets.is_empty() { return; }
-        self.law.kill_rights.insert(character, targets.into_iter().collect());
+    pub(super) fn restore_kill_rights(&mut self, character: u64, rights: Vec<KillRight>) {
+        if rights.is_empty() {
+            return;
+        }
+        self.law.kill_rights.insert(
+            character,
+            rights
+                .into_iter()
+                .map(|r| (r.counterpart_character_id, r))
+                .collect(),
+        );
     }
-    pub(super) fn kill_rights_of(&self, character: u64) -> Vec<u64> {
-        self.law.kill_rights.get(&character).into_iter().flatten().copied().collect()
+    pub(super) fn kill_rights_of(&self, character: u64) -> Vec<KillRight> {
+        let Some(rights) = self.law.kill_rights.get(&character) else {
+            return Vec::new();
+        };
+        let now = crucysian_domain::clock::filetime_now().ok();
+        rights
+            .values()
+            .copied()
+            .filter(|r| now.is_none_or(|at| r.is_live_at(at)))
+            .collect()
     }
     /// A right given or used up while its holder flies here.
     pub(super) fn kill_right_changed(&mut self, change: KillRightChange) {
         if !self.ships.values().any(|ship| ship.slim.character_id == change.holder) { return; }
         let held = self.law.kill_rights.entry(change.holder).or_default();
-        if change.set { held.insert(change.target); } else { held.remove(&change.target); }
+        if change.set {
+            held.insert(
+                change.target,
+                KillRight {
+                    counterpart_character_id: change.target,
+                    issued_filetime: change.at,
+                },
+            );
+        } else if held
+            .get(&change.target)
+            .is_some_and(|right| right.issued_filetime == change.at)
+        {
+            held.remove(&change.target);
+        }
     }
     pub(super) fn criminal(&self, character: u64) -> bool { self.flag(character, None).is_some() }
     pub(super) fn unlawful_attack(&self, pilot: u64, victim: u64) -> bool {
@@ -209,9 +238,26 @@ impl SystemTask {
                 let same_corp = attacker.corporation_id == other.corporation_id && is_player_corporation(other.corporation_id);
                 let flagged = self.flag(victim, None).is_some() || self.flag(victim, Some(character)).is_some()
                     || self.flag(victim, Some(attacker.corporation_id)).is_some();
-                let fair_game = outlaw(other.security) || same_corp || self.at_war(attacker, other)
-                    || self.law.kill_rights.get(&character).is_some_and(|rights| rights.contains(&victim));
-                (victim, legal_player_target(u64::from(other.type_id) == CAPSULE_TYPE, fair_game, flagged))
+                let fair_game = outlaw(other.security)
+                    || same_corp
+                    || self.at_war(attacker, other)
+                    || self
+                        .law
+                        .kill_rights
+                        .get(&character)
+                        .and_then(|rights| rights.get(&victim))
+                        .is_some_and(|right| {
+                            crucysian_domain::clock::filetime_now()
+                                .is_ok_and(|now| right.is_live_at(now))
+                        });
+                (
+                    victim,
+                    legal_player_target(
+                        u64::from(other.type_id) == CAPSULE_TYPE,
+                        fair_game,
+                        flagged,
+                    ),
+                )
             }
             Owner::Entity { corporation } => (corporation, corporation != CONCORD || self.entities.by_ball.get(&target).is_some_and(|entity| entity.kind == Kind::Sentry)),
             _ => return,

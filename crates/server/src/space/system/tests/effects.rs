@@ -213,6 +213,34 @@ fn a_warp_disruption_field_holds_the_ships_in_it_and_stops_warps_at_its_edge() {
 }
 
 #[test]
+fn long_warps_intersect_the_near_edge_even_off_centre() {
+    let (mut task, _, _) = pair(5_000.0);
+    let point = [6.45e12, 9.58e12, 1.35e12];
+    task.park
+        .set_position(1002, [3.91e11, 4.12e10, point[2]])
+        .unwrap();
+    task.fields.insert(1001, 20_000.0);
+    for offset in [0.0, 12_000.0, 19_999.0, 20_000.0, 20_001.0] {
+        let centre = [point[0], point[1], point[2] + offset];
+        task.park.set_position(1001, centre).unwrap();
+        let landing = task.warp_landing(1002, point, 0.0);
+        if offset >= 20_000.0 {
+            assert!(landing.is_none(), "tangent or clear at {offset}");
+            continue;
+        }
+        let at = landing.unwrap();
+        let distance = at
+            .iter()
+            .zip(centre)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!((distance - 20_000.0).abs() < 0.01, "{offset}: {distance}");
+        assert!(at[0] < point[0] && at[1] < point[1]);
+    }
+}
+
+#[test]
 fn a_nosferatu_drains_only_the_fuller_capacitor() {
     let (mut task, _, _) = pair(3_000.0);
     fit(&mut task, FIRST, program(3250, 2, vec![Event::Leech { by: 90 }], vec![]), 20_000.0, vec![(90, 10.0)]);

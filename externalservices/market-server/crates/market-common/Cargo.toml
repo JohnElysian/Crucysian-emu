@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+base16ct.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
@@ -13,3 +14,6 @@ sha2.workspace = true
 tokio.workspace = true
 ring = "0.17"
 flate2 = "1.1"
+
+[lints]
+workspace = true
