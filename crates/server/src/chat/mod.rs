@@ -815,6 +815,56 @@ impl ChatAuthority {
         participant.actor = actor(snapshot, roles);
         Ok(participant)
     }
+    /// Membership may change while a client is silent in chat. Before its
+    /// next move, advance the same selected lease and unsubscribe it from
+    /// channels it has lost. Joining new channels remains a client request.
+    pub(crate) fn change_membership(
+        &self,
+        identity: crate::outbound::OutboundIdentity,
+        selected: &CharacterStateSnapshot,
+        guest: crate::docked_services::StationGuest,
+        roles: u64,
+    ) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| anyhow!("chat authority unavailable"))?;
+        let session = identity.session_id;
+        let participant = state.sessions.get(&session).context("chat lease not attached")?;
+        let old = &participant.selected;
+        ensure!(
+            live_session(&state, session)
+                && !state.moving.contains_key(&session)
+                && participant.recipient.client_id == identity.client_id
+                && identity.account_id == selected.account_id
+                && old.account_id == selected.account_id
+                && old.character_id == selected.character_id
+                && old.name == selected.name
+                && guest.character_id == selected.character_id
+                && guest.corporation_id == selected.corporation_id
+                && !crate::character_control::place_changed(old, selected)
+                && old.region_id == selected.region_id
+                && old.constellation_id == selected.constellation_id
+                && (same_inventory_context(old, selected)
+                    || (old.context_revision < selected.context_revision
+                        && old.data_revision < selected.data_revision)),
+            "chat membership lease changed"
+        );
+        let lost: Vec<_> = participant.channels.iter().filter(|channel| match channel {
+            ChannelId::Scoped(ChannelScope::Corporation, id) => *id != guest.corporation_id,
+            ChannelId::Scoped(ChannelScope::Alliance, id) => Some(*id) != guest.alliance_id,
+            ChannelId::Scoped(ChannelScope::Militia, id) => Some(*id) != guest.war_faction_id,
+            _ => false,
+        }).cloned().collect();
+        if !lost.is_empty() {
+            self.leave(&mut state, session, &lost, &lost.iter().cloned().collect(), || Ok(()))?;
+        }
+        let participant = state.sessions.get_mut(&session).context("chat lease ended")?;
+        participant.selected = Arc::new(selected.clone());
+        participant.actor.corporation = guest.corporation_id;
+        participant.actor.corporation_roles = roles;
+        participant.actor.alliance = guest.alliance_id;
+        participant.actor.war_faction = guest.war_faction_id;
+        Ok(())
+    }
+
     fn reserve(&self, batch: Vec<ChatDeliveryItem>) -> Result<Option<Box<dyn ChatPublication>>> {
         self.reserve_mode(batch, false)
     }
@@ -4030,6 +4080,35 @@ pub(crate) mod tests {
         assert!(matches!(graph.nodes[args[2]], Value::None));
         Ok(())
     }
+    #[test]
+    fn silent_participant_tracks_new_corporation_before_the_next_move() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let authority = fixture(root.path(), Arc::new(Delivery::default()), ChatLimits::default())?;
+        let _lease = insert(&authority, 1)?;
+        let identity = crate::outbound::OutboundIdentity { session_id: 1, client_id: 101, account_id: 1 };
+        let mut pilot = profile(1001);
+        let guest = crate::docked_services::StationGuest {
+            character_id: 1001, corporation_id: 98_000_003,
+            alliance_id: Some(99_000_001), war_faction_id: None,
+        };
+        pilot.corporation_id = guest.corporation_id;
+        pilot.context_revision += 1;
+        pilot.data_revision += 1;
+        authority.change_membership(identity, &pilot, guest, 42)?;
+        let state = authority.state.lock().unwrap();
+        let participant = &state.sessions[&1];
+        assert_eq!(participant.actor.corporation, guest.corporation_id);
+        assert_eq!(participant.actor.alliance, guest.alliance_id);
+        assert_eq!(participant.actor.corporation_roles, 42);
+        assert_eq!(*participant.selected, pilot);
+        drop(state);
+        pilot.station_id = None;
+        pilot.context_revision += 1;
+        pilot.data_revision += 1;
+        assert!(authority.change_membership(identity, &pilot, guest, 0).is_err());
+        Ok(())
+    }
+
     #[test]
     fn selected_ship_switch_preserves_chat_lease_but_relocation_is_rejected() -> Result<()> {
         let root = tempfile::tempdir()?;

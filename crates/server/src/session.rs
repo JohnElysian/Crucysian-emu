@@ -18,6 +18,15 @@ use tokio::{
 
 /// Below this, encrypting a frame on the session's own thread beats handing it over.
 const INLINE_CRYPT_BYTES: usize = 2 * 1024;
+#[cfg(feature = "day-test")]
+pub mod packing;
+
+fn encrypt_gameplay(cipher: &crate::crypto::SessionCipher, frame: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(feature = "day-test")]
+    return packing::encode(cipher, frame);
+    #[cfg(not(feature = "day-test"))]
+    cipher.encrypt(frame)
+}
 /// At this size a reply takes long enough to encrypt that it queues with other big
 /// ones rather than competing with everyone's normal traffic for cores.
 const HEAVY_CRYPT_BYTES: usize = 64 * 1024;
@@ -80,7 +89,7 @@ async fn publish_notifications<W: AsyncWrite + Unpin>(
         if message.is_live() {
             let plain = message.encode(graph_limits)?;
             crate::capture::record(connection, true, &plain);
-            let encrypted = cipher.encrypt(&plain)?;
+            let encrypted = encrypt_gameplay(&cipher, &plain)?;
             ensure!(
                 encrypted.len() <= limits.max_encrypted_frame_bytes,
                 "notification frame exceeds the limit"
@@ -128,7 +137,7 @@ async fn publish_notification<W: AsyncWrite + Unpin>(
         }
         let plain = message.encode(graph_limits)?;
         crate::capture::record(connection, true, &plain);
-        let encrypted = cipher.encrypt(&plain)?;
+        let encrypted = encrypt_gameplay(&cipher, &plain)?;
         Ok(Some((message, encrypted)))
     };
     // Almost every notification is a few hundred bytes, and handing one to another
@@ -365,7 +374,7 @@ async fn send_prepared<W: AsyncWrite + Unpin>(
         encrypt_prepared(work, prepared, move |frames| {
             frames.encrypt_with(|frame| {
                 crate::capture::record(connection, true, frame);
-                outgoing.encrypt(frame)
+                encrypt_gameplay(&outgoing, frame)
             })
         }),
     )
@@ -609,7 +618,6 @@ async fn run_inner(
                                         commit.commit();
                                     }
                                     Some(crate::corporation_transition_service::ExternalChange::Retry(pending))=>{
-                                        eprintln!("membership change for session {} waited 10 s to seal; retrying at the next idle point",sequence.login_session().session_id());
                                         changes.restore(pending);
                                     }
                                     None=>{}

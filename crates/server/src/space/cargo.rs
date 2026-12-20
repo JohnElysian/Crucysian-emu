@@ -2,47 +2,21 @@
 //! containers. The system confirms range before a move (`reach`) and hears what
 //! a committed move did after it (`custody`); storage is the authority between.
 use super::{SpaceService, SystemSenders, system::{Command, JettisonSite, Reach}};
-use crate::{blocking_work::BlockingWork, service_registry::ServiceReply};
+use crate::service_registry::ServiceReply;
 use anyhow::{Result, anyhow};
 use crucysian_protocol::exceptions::{PublicError, UserErrorArgs, UserErrorCode};
 use crucysian_storage::{
-    CharacterStateSnapshot, Error as StorageError, Storage, combat::LossDebris, item_moves::{MOVE_CHUNK_ITEMS, SpaceCustody},
+    CharacterStateSnapshot, Error as StorageError, combat::LossDebris, item_moves::SpaceCustody,
     space_cargo::{MAX_ABANDON_ITEMS, SpaceContainer},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 impl SpaceService {
     /// Whether the pilot's ship reaches these containers now (0 = none asked).
     /// None when the pilot is docked.
     pub(crate) async fn reach(&self, profile: &CharacterStateSnapshot, containers: [u64; 2]) -> Result<Option<[Reach; 2]>> {
         let ship_id = profile.ship_item_id;
-        let found = self.pilot_command(profile, move |reply| Command::Reach { ship_id, containers, reply }).await?;
-        let Some(mut found) = found else { return Ok(None) };
-        let unopened: Vec<_> = containers.into_iter().zip(found).filter(|(_, reach)| *reach == Reach::Unopened).map(|(id, _)| id).collect();
-        if !unopened.is_empty() {
-            let opened = self.open_wrecks(profile, unopened).await?;
-            for (container, reach) in containers.into_iter().zip(&mut found).filter(|(_, reach)| **reach == Reach::Unopened) {
-                *reach = if opened.contains(&container) { Reach::InRange } else { Reach::NotInSpace };
-            }
-        }
-        Ok(Some(found))
-    }
-
-    /// Store the wrecks among these that only their system has yet; answers which.
-    async fn open_wrecks(&self, profile: &CharacterStateSnapshot, containers: Vec<u64>) -> Result<Vec<u64>> {
-        let wrecks = self.pilot_command(profile, move |reply| Command::Unopened { containers, reply }).await?.unwrap_or_default();
-        if wrecks.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (storage, systems, system) = (self.storage.clone(), Arc::clone(&self.systems), profile.solar_system_id);
-        self.work
-            .submit(move || {
-                let wrecks = storage.stand_looted_wrecks(system, wrecks)?;
-                let opened = wrecks.iter().map(|row| row.item_id).collect();
-                send_committed_cargo(&systems, system, Command::Opened { wrecks })?;
-                Ok(opened)
-            })?
-            .await?
+        self.pilot_command(profile, move |reply| Command::Reach { ship_id, containers, reply }).await
     }
 
     /// Where the pilot's ship would jettison a new can now; None when
@@ -76,7 +50,6 @@ impl SpaceService {
         if containers.is_empty() {
             return Ok(super::none_reply());
         }
-        self.open_wrecks(profile, containers.clone()).await?;
         let (storage, at_sim) = (self.storage.clone(), self.clock.now()?);
         let (character, system) = (profile.character_id, profile.solar_system_id);
         let systems = Arc::clone(&self.systems);
@@ -111,40 +84,6 @@ impl SpaceService {
     }
 }
 
-/// Unused item IDs at hand, so that a system can name a wreck without waiting on the
-/// writer. They are reserved a batch at a time as they run low.
-pub(super) struct SpareIds {
-    storage: Storage,
-    work: BlockingWork,
-    ids: Arc<Mutex<Vec<u64>>>,
-}
-impl SpareIds {
-    /// Fewer left than this, and the next batch is reserved.
-    const LOW: usize = 4 * MOVE_CHUNK_ITEMS;
-
-    pub(super) fn new(storage: Storage, work: BlockingWork) -> Self {
-        let spare = Self { storage, work, ids: Arc::default() };
-        for _ in 0..Self::LOW / MOVE_CHUNK_ITEMS { spare.reserve(); }
-        spare
-    }
-    /// None when they have run out faster than the writer reserves them.
-    pub(super) fn take(&self) -> Option<u64> {
-        let mut ids = self.ids.lock().ok()?;
-        let id = ids.pop();
-        let low = ids.len() < Self::LOW && ids.len().is_multiple_of(MOVE_CHUNK_ITEMS / 2);
-        drop(ids);
-        if low { self.reserve(); }
-        id
-    }
-    fn reserve(&self) {
-        let (storage, ids) = (self.storage.clone(), Arc::clone(&self.ids));
-        let _ = self.work.submit(move || match storage.reserve_item_ids(MOVE_CHUNK_ITEMS) {
-            Ok(batch) => if let Ok(mut ids) = ids.lock() { ids.extend(batch); },
-            Err(error) => eprintln!("space: reserving item IDs: {error:#}"),
-        });
-    }
-}
-
 /// Called on the worker after SQLite commits. Keep the sender alive and make
 /// room in the bounded queue before the worker finishes, even if the RPC ended.
 fn send_committed_cargo(systems: &SystemSenders, system: u64, command: Command) -> Result<()> {
@@ -158,7 +97,8 @@ fn send_committed_cargo(systems: &SystemSenders, system: u64, command: Command) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, time::Duration};
+    use crate::blocking_work::BlockingWork;
+    use std::{collections::HashMap, sync::Mutex, time::Duration};
     use tokio::{sync::{mpsc, oneshot}, time::timeout};
 
     #[tokio::test]

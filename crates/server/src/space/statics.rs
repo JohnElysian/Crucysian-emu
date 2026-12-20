@@ -474,6 +474,11 @@ impl StaticsCache {
             systems: std::sync::Mutex::new(HashMap::new()),
         }
     }
+    /// A prefetch hint must not load the map or the database on a socket worker.
+    pub(super) fn gate_destination(&self, system: u64, gate: u64) -> Option<u64> {
+        let systems = self.systems.lock().ok()?;
+        Some(systems.get(&system)?.gates.get(&gate)?.destination.system)
+    }
     /// Blocking on first use of a system: run on the bounded worker.
     pub(crate) fn system(&self, system_id: u64) -> Result<Arc<SystemStatics>> {
         if let Some(found) = self

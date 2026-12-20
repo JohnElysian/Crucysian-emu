@@ -158,7 +158,7 @@ impl SpaceService {
     pub(super) fn standing_debris(&self, debris: LossDebris, position: Vector) -> Result<(crucysian_simulation::destiny::Ball, Debris)> {
         let kind = self.debris_type(debris.container.type_id)?;
         let state = ContainerState::standing(&debris.container);
-        Ok(system::debris(kind, Debris { slim: debris_slim(&debris), container: Some(state), unopened: None }, position))
+        Ok(system::debris(kind, Debris { slim: debris_slim(&debris), container: Some(state) }, position))
     }
 
     /// The inventory message for units added to a stack that held `previous`.

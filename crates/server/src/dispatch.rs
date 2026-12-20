@@ -1541,6 +1541,10 @@ const WAITS_ON_A_PILOT: &[(&str, &str)] = &[("LSC", "Invite")];
 /// pilot's publication), so a wait is told apart from slow work.
 fn note_slow(target: &str, method: &str, elapsed: Duration, retries: u32) {
     if elapsed >= SLOW_CALL && !WAITS_ON_A_PILOT.contains(&(target, method)) {
+        #[cfg(feature = "day-test")]
+        if !crate::space::exercise::CALLS.sample(elapsed) {
+            return;
+        }
         let describe =
             |text: &str| -> String { text.chars().filter(|c| !c.is_control()).take(64).collect() };
         let waited = if retries > 0 {
@@ -1663,6 +1667,12 @@ fn handler_result(result: anyhow::Result<ServiceReply>) -> Result<DispatchResult
     match result {
         Ok(reply) => Ok(DispatchResult::Success(reply)),
         Err(error) if is_contention(&error) => Ok(DispatchResult::Rejected(PublicError::Busy)),
+        // A snapshot can still be running in the market child. Report a
+        // temporary refusal without feeding it back into retry_contention.
+        Err(error) if error.is::<market_common::rpc::ReadTimeout>() => {
+            eprintln!("market snapshot timeout: {error:#}");
+            Ok(DispatchResult::Rejected(PublicError::Busy))
+        }
         Err(error) => {
             // One failed call fails that call. The client gets a fixed message and
             // never the internal error chain, and its connection stays up, because
@@ -2466,6 +2476,12 @@ mod tests {
                 crate::blocking_work::BlockingWorkError::WorkerFailed
             ))),
             Ok(DispatchResult::Rejected(PublicError::InternalError))
+        ));
+        let timeout = anyhow::Error::new(market_common::rpc::ReadTimeout).context("GetOrders");
+        assert!(!is_contention(&timeout));
+        assert!(matches!(
+            handler_result(Err(timeout)),
+            Ok(DispatchResult::Rejected(PublicError::Busy))
         ));
         // One failed call fails that call, and its private detail stays local.
         assert!(matches!(

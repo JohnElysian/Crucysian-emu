@@ -325,6 +325,25 @@ pub(crate) fn station_handoff_valid(current: Option<u64>, destination: Option<u6
 pub(crate) fn place_changed(old: &CharacterStateSnapshot, new: &CharacterStateSnapshot) -> bool {
     old.station_id != new.station_id || old.solar_system_id != new.solar_system_id
 }
+/// A corporation or role update can be durable while the pilot still has the
+/// previous selected lease. Never treat a different ship or place as that update.
+pub(crate) fn membership_successor(old: &CharacterStateSnapshot, new: &CharacterStateSnapshot) -> bool {
+    old.account_id == new.account_id
+        && old.character_id == new.character_id
+        && old.name == new.name
+        && !place_changed(old, new)
+        && old.constellation_id == new.constellation_id
+        && old.region_id == new.region_id
+        && old.ship_item_id == new.ship_item_id
+        && old.ship_location_id == new.ship_location_id
+        && old.ship_owner_id == new.ship_owner_id
+        && old.ship_type_id == new.ship_type_id
+        && old.ship_quantity == new.ship_quantity
+        && old.catalog_generation == new.catalog_generation
+        && old.catalog_manifest_sha256 == new.catalog_manifest_sha256
+        && old.context_revision < new.context_revision
+        && old.data_revision < new.data_revision
+}
 fn station_gate_active(state: &State, station: u64) -> bool {
     state
         .station_gates
@@ -1006,13 +1025,12 @@ impl CharacterControlHandle {
         ensure!(
             !session.switching
                 && old.phase.load(Ordering::Acquire) == ACTIVE
-                && Arc::ptr_eq(&old.profile, expected)
-                && !old
-                    .profile
-                    .station_id
-                    .is_some_and(|station| station_gate_active(&state, station)),
+                && Arc::ptr_eq(&old.profile, expected),
             "selected character switch unavailable"
         );
+        if old.profile.station_id.is_some_and(|station| station_gate_active(&state, station)) {
+            return Err(StationPresenceBusy.into());
+        }
         let old = Arc::clone(old);
         state
             .sessions
@@ -1271,14 +1289,7 @@ impl PendingCharacterSwitch {
         &mut self, profile: Arc<CharacterStateSnapshot>,
     ) -> Result<()> {
         let old = &self.old.profile;
-        ensure!(self.new.is_none()
-            && profile.account_id == old.account_id
-            && profile.character_id == old.character_id
-            && profile.station_id == old.station_id
-            && profile.ship_item_id == old.ship_item_id
-            && profile.catalog_generation == old.catalog_generation
-            && profile.context_revision > old.context_revision
-            && profile.data_revision > old.data_revision,
+        ensure!(self.new.is_none() && membership_successor(old, &profile),
             "invalid external membership replacement");
         self.new = Some(Arc::new(Slot { profile, phase: AtomicU8::new(PENDING),
             publication: Mutex::new(None) }));
@@ -1336,7 +1347,10 @@ impl PendingCharacterSwitch {
     }
     /// Called only after the entire ordered response has been written.
     pub(crate) fn commit_switch(&mut self) -> Result<()> {
-        self.commit_checked(false)
+        self.commit_checked(false, None)
+    }
+    pub(crate) fn commit_membership(&mut self, guest: crate::docked_services::StationGuest) -> Result<()> {
+        self.commit_checked(false, Some(guest))
     }
     /// Install the shared durable presence immediately after SQLite commits,
     /// before releasing the short station gate and publishing peer events.
@@ -1469,9 +1483,9 @@ impl PendingCharacterSwitch {
     }
     /// Activate the RPC lease after its ordered session-change write.
     pub(crate) fn commit_docked_relocation(&mut self) -> Result<()> {
-        self.commit_checked(true)
+        self.commit_checked(true, None)
     }
-    fn commit_checked(&mut self, relocated: bool) -> Result<()> {
+    fn commit_checked(&mut self, relocated: bool, guest: Option<crate::docked_services::StationGuest>) -> Result<()> {
         let new = self
             .new
             .as_ref()
@@ -1510,6 +1524,19 @@ impl PendingCharacterSwitch {
                     .is_some_and(|slot| Arc::ptr_eq(slot, &self.old)),
             "ship switch lease changed"
         );
+        if let Some(guest) = guest {
+            ensure!(
+                guest.character_id == new.profile.character_id
+                    && guest.corporation_id == new.profile.corporation_id,
+                "station membership identity changed"
+            );
+            if let Some(announced) = session.room
+                .and_then(|id| state.rooms.get_mut(&id))
+                .and_then(|room| room.guests.get_mut(&self.session_id))
+            {
+                *announced = guest;
+            }
+        }
         self.old.phase.store(CANCELLED, Ordering::Release);
         new.phase.store(ACTIVE, Ordering::Release);
         state

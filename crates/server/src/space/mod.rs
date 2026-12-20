@@ -13,14 +13,20 @@
 //! sent once the ship is within 2,500 m of the station (00803:5850-5861). A
 //! stargate jump is `PerformSessionChange('Jump', bp.CmdStargateJump, fromGateID,
 //! toGateID, session.shipid)` once within 2,500 m of the gate (00803:4644-4671).
-mod bounties;
+pub(crate) mod bounties;
+#[cfg(feature = "day-test")]
+pub mod exercise;
 mod cargo;
 mod customs;
 pub(crate) mod combat;
 pub(crate) mod loss;
 mod loot;
+mod keeper;
+pub(crate) use keeper::Keeper;
 mod mining;
 mod npc;
+mod saves;
+pub mod performance;
 pub(crate) use npc::Request as NpcRequest;
 #[cfg(test)]
 pub(crate) use npc::verify_real_catalog as verify_npc_catalog;
@@ -105,14 +111,16 @@ pub struct SpaceService {
     /// What the insurers hold hulls to be worth; None without an insurance catalog.
     insurance: Option<Arc<InsuranceQuotePublication>>,
     wars: Arc<crate::wars::WarBook>,
-    spare_ids: cargo::SpareIds,
     ores: mining::OreCatalog,
     npcs: Arc<npc::NpcCatalog>,
+    pub(crate) mission_catalog: std::sync::OnceLock<Arc<crate::missions::catalog::Catalog>>,
     npc_settings: npc::Settings,
     clock: Arc<SimulationClock>,
+    pub(crate) performance: Arc<performance::Meter>,
     transitions: Arc<DockedRelocationService>,
     statics: Arc<StaticsCache>,
     systems: Arc<SystemSenders>,
+    checkpoints: saves::Queue,
     strings: Arc<[Vec<u8>]>,
     limits: Limits,
     commands: usize,
@@ -259,7 +267,6 @@ impl SpaceService {
         let space = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             statics: Arc::new(StaticsCache::new(storage.clone(), catalog, scenery)),
-            spare_ids: cargo::SpareIds::new(storage.clone(), work.clone()),
             storage,
             work,
             hub,
@@ -269,10 +276,13 @@ impl SpaceService {
             wars,
             ores,
             npcs,
+            mission_catalog: std::sync::OnceLock::new(),
             npc_settings,
             clock,
+            performance: Arc::default(),
             transitions,
             systems: Arc::default(),
+            checkpoints: saves::Queue::default(),
             strings,
             limits,
             commands: server_limits.space_commands_for(max_sessions),
@@ -280,7 +290,6 @@ impl SpaceService {
             containers: server_limits.space_containers,
             idle: Duration::from_secs(server_limits.space_idle_seconds.max(1)),
         });
-        bounties::spawn_payouts(&space);
         Ok(space)
     }
 
@@ -324,6 +333,7 @@ impl SpaceService {
                 npc_settings: self.npc_settings,
                 idle: self.idle,
                 clock: Arc::clone(&self.clock),
+                performance: Arc::clone(&self.performance),
                 seed: getrandom::u64()?,
                 profiles: Arc::new(ProfileWorker { space: self.me.clone(), owner: tx.downgrade() }),
                 wars: Arc::clone(&self.wars),
@@ -350,6 +360,24 @@ impl SpaceService {
                 bail!("solar system {system_id} command queue is full")
             }
         }
+    }
+
+    /// A ship already in a running park needs no database or blocking
+    /// worker to reach its owner. A cold or retiring owner follows the
+    /// usual preparation path, keeping the same bounded inbox policy.
+    async fn flight_command(&self, system_id: u64, command: Command) -> Result<()> {
+        let command = match self.running_system(system_id) {
+            Ok(tx) => match tx.try_send(command) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    bail!("solar system {system_id} command queue is full")
+                }
+                Err(mpsc::error::TrySendError::Closed(command)) => command,
+            },
+            Err(_) => command,
+        };
+        let space = self.self_arc()?;
+        self.work.submit(move || space.send_blocking(system_id, command))?.await?
     }
 
     /// Send a command to a system's owner only if it is running (a result for a
@@ -545,39 +573,18 @@ impl SpaceService {
         }
         let space = self.self_arc()?;
         let system_id = binding.system_id;
-        // None: no such station or ship here; Some(distance) beyond reach.
-        let refused = self
-            .work
-            .submit(move || -> Result<Option<Option<f64>>> {
-                let (statics, _) = space.system_blocking(system_id)?;
-                let Some(facts) = statics.stations.get(&station) else {
-                    return Ok(Some(None));
-                };
-                let Some(ship) = space.locate_blocking(system_id, ship_id)? else {
-                    return Ok(Some(None));
-                };
-                let (centre, radius) = (facts.row.position, facts.row.radius);
-                Ok((!system::within_interaction_range(&ship, centre, radius))
-                    .then(|| Some(system::surface_distance(&ship, centre, radius))))
-            })?
-            .await??;
-        match refused {
-            None => {}
-            Some(None) => return Ok(ServiceReply::public_error(PublicError::BadRequest)),
-            Some(Some(distance)) => {
-                return refusal(UserErrorCode::Named(NOT_CLOSE_ENOUGH_TO_DOCK), UserErrorArgs::Counts {
-                    names: ["maxdist", "currdist"],
-                    values: [INTERACTION_RANGE as i64, distance.max(0.0).round() as i64],
-                });
-            }
+        if profile.solar_system_id != system_id {
+            return Ok(ServiceReply::public_error(PublicError::BadRequest));
         }
-        if let Some(time) = self.pilot_command(&profile, move |reply| Command::CriminalTime { ship_id, reply }).await?.flatten() {
-            return criminal_refusal("CantDockGlobalCriminalFlag", time);
+        // A single owner command reads range, warp, cloak and aggression
+        // from the same frame. Capture revalidates before any database move.
+        let requested_at = self.clock.now()?;
+        match self.pilot_command(&profile, move |reply| Command::CheckDock { ship_id, station, requested_at, reply }).await? {
+            Some(Ok(Some(wait))) => tokio::time::sleep(wait).await,
+            Some(Ok(None)) => {}
+            Some(Err(reason)) => return reason.reply(),
+            None => return Ok(ServiceReply::public_error(PublicError::BadRequest)),
         }
-        if self.pilot_command(&profile, move |reply| Command::Cloaked { ship_id, reply }).await? == Some(true) {
-            return refusal(UserErrorCode::Named("CantDockWhileCloaked"), UserErrorArgs::None);
-        }
-        let space = self.self_arc()?;
         let departing = Arc::clone(&space);
         let capture: SpaceCapture = Box::new(move || departing.pause_departure(system_id, ship_id, Some(station)));
         let step: SpaceStep = Box::new(move |_, _| space.leave_blocking(system_id, ship_id, None).map(drop));
@@ -695,18 +702,16 @@ impl SpaceService {
         }
         let space = self.self_arc()?;
         let ship = profile.ship_item_id;
-        let requested_at = self.clock.now()?;
-        let plan = self.work.submit(move || -> Result<_> {
+        let (statics, anchor, random) = self.work.submit(move || -> Result<_> {
             let (statics, _) = space.system_blocking(system)?;
             let anchor = statics.solar_arrival_anchor().context("destination has no gate or sun")?;
-            let random = random_units()?;
-            Ok(space.begin_transfer(source, ship, None, requested_at)?.map(|carried| {
+            Ok((statics, anchor, random_units()?))
+        })?.await??;
+        let plan = match self.prepare_tr_departure(source, ship).await? {
+            Ok(carried) => {
                 let position = statics::arrival_point(anchor, f64::from(carried.ball.radius), random);
                 JumpPlan::new(carried, position, &statics)
-            }))
-        })?.await??;
-        let plan = match plan {
-            Ok(plan) => plan,
+            }
             Err(JumpRefusal::InWarp | JumpRefusal::Settling(_)) => return message("Finish the current warp before using /solar."),
             Err(JumpRefusal::Criminal(time)) => return criminal_refusal("CantJumpGlobalCriminalFlag", time),
             Err(JumpRefusal::Cloaked) => return refusal(UserErrorCode::Named("CantJumpWhileCloaked"), UserErrorArgs::None),
@@ -809,37 +814,73 @@ impl SpaceService {
             .context("ship in space has no saved position")?;
         timer.mark("saved position");
         let entry = self.ship_entry(profile, saved.position, None, &mut timer)?;
-        let entered = self.enter_blocking(profile.solar_system_id, entry, None);
+        self.enter_blocking(profile.solar_system_id, entry, None)?;
         timer.mark("enter");
+        // A returning pilot must still get a ballpark if the journal is busy.
+        // The native bookmark can retry any failed site admission.
+        if let Err(error) = self.restore_encounter(profile, saved.position) {
+            eprintln!("mission reentry for {} deferred: {error:#}", profile.character_id);
+        }
+        timer.mark("restore mission");
         timer.finish();
-        entered
+        Ok(())
     }
 
     /// A pilot warping to a stargate will likely jump: prepare the far system now,
     /// off that pilot's path, so the jump finds its statics and owner warm. Shared
     /// and cached like every system; nothing per pilot.
     fn prefetch_gate_destination(&self, system_id: u64, target: i64) -> Result<()> {
-        let (statics, _) = self.system_blocking(system_id)?;
-        let Some(gate) = u64::try_from(target).ok().and_then(|t| statics.gates.get(&t)) else {
+        let Some(destination) = u64::try_from(target).ok()
+            .and_then(|id| self.statics.gate_destination(system_id, id)) else {
             return Ok(());
         };
-        let destination = gate.destination.system;
+        if self.running_system(destination).is_ok_and(|tx| !tx.is_closed()) {
+            return Ok(());
+        }
         let space = self.self_arc()?;
         // Fire and forget: the job runs to completion whether or not it is awaited.
-        drop(self.work.submit(move || {
+        // Admission can be busy. The warp already succeeded, and the
+        // actual jump always prepares its destination if still cold.
+        let _ = self.work.submit(move || {
             if let Err(error) = space.system_blocking(destination) {
                 eprintln!("space: system {destination} not prepared ahead of a jump: {error:#}");
             }
-        })?);
+        });
         Ok(())
     }
 
+    pub(crate) async fn change_membership(
+        &self, profile: &CharacterStateSnapshot, previous: u64,
+        guest: crate::docked_services::StationGuest,
+    ) -> Result<()> {
+        let Some(tx) = self.systems.lock().map_err(|_| anyhow!("space systems unavailable"))?
+            .get(&profile.solar_system_id).cloned() else { return Ok(()) };
+        let (reply, result) = oneshot::channel();
+        tx.send(Command::Membership {
+            ship: profile.ship_item_id, account: profile.account_id, previous,
+            revision: profile.context_revision, guest, reply,
+        }).await.map_err(|_| anyhow!("space ship ended"))?;
+        result.await?
+    }
+
     /// The pilot's session ended in space: save where the ship is and take it out.
-    pub(crate) fn pilot_left_blocking(&self, profile: &CharacterStateSnapshot) -> Result<()> {
+    pub(crate) fn pilot_left_blocking(
+        &self, closing: &CharacterStateSnapshot, profile: &CharacterStateSnapshot,
+    ) -> Result<()> {
         if !profile.is_in_space() {
             return Ok(());
         }
-        if let Some(checkpoint) = self.leave_blocking(profile.solar_system_id, profile.ship_item_id, None)? {
+        if let Some(mut checkpoint) = self.leave_blocking(profile.solar_system_id, profile.ship_item_id, None)? {
+            // The membership writer can win the race with a disconnect. Only
+            // the exact closing session and its guarded successor may reconcile.
+            if checkpoint.context == closing.context_revision
+                && crate::character_control::membership_successor(closing, profile)
+                && checkpoint.character == profile.character_id
+                && checkpoint.system == profile.solar_system_id
+                && checkpoint.ship == profile.ship_item_id
+            {
+                checkpoint.context = profile.context_revision;
+            }
             self.storage.save_combat_checkpoints(vec![checkpoint])?;
         }
         Ok(())
@@ -868,13 +909,15 @@ impl SpaceService {
         let (reply, done) = oneshot::channel();
         tx.blocking_send(Command::PauseDeparture { ship_id: ship, station, reply })
             .map_err(|_| anyhow!("space ship ended"))?;
-        let (sample, seat) = done.blocking_recv()?.ok_or(crucysian_storage::Error::Conflict("ship can no longer depart"))?;
+        let (sample, seat) = done.blocking_recv()??;
         Ok(Departure { _hold: CombatHold::new(tx, &sample), sample, seat: Some(seat) })
     }
 
     fn persist_combat_samples(&self, samples: Vec<Checkpoint>, refresh: bool) -> Result<()> {
         use crucysian_storage::item_moves::MoveReceipt;
-        let system = samples.first().map(|sample| sample.system);
+        let origins = samples.iter().filter(|sample| {
+            refresh && sample.state.as_ref().is_some_and(|state| !state.slots.is_empty())
+        }).map(|s| ((s.character, s.ship), s.system)).collect::<Vec<_>>();
         let crystals = self.storage.save_combat_checkpoints(samples)?;
         if crystals.is_empty() { return Ok(()); }
         let mut by_pilot = std::collections::BTreeMap::new();
@@ -883,7 +926,7 @@ impl SpaceService {
         }
         for ((character, ship_id), retired) in by_pilot {
             self.tell_moves(character, &MoveReceipt { retired, ..MoveReceipt::default() });
-            if refresh && let Some(system) = system {
+            if let Some(&(_, system)) = origins.iter().find(|(key, _)| *key == (character, ship_id)) {
                 let _ = self.send_existing(system, Command::Refit { ship_id });
             }
         }
@@ -1154,25 +1197,47 @@ struct ProfileWorker {
     owner: mpsc::WeakSender<Command>,
 }
 impl ProfileSink for ProfileWorker {
-    fn record_bounty(&self, kill: crucysian_storage::npc_bounties::BountyKill) -> bool {
-        let Some(space) = self.space.upgrade() else { return false };
-        let storage = space.storage.clone();
-        space.work.submit(move || {
-            if let Err(error) = storage.record_npc_bounty(kill) {
-                eprintln!("space: bounty for {} not recorded: {error:#}", kill.character_id);
-            }
-        }).is_ok()
-    }
-    fn record_security_loss(&self, loss: crucysian_storage::character_histories::SecurityLoss) -> bool {
-        let Some((space, owner)) = self.space.upgrade().zip(self.owner.upgrade()) else { return false };
+    fn persist(
+        &self,
+        operation: [u8; 16],
+        event: Arc<crucysian_storage::space_events::SpaceEvent>,
+        done: oneshot::Sender<system::EventAck>,
+    ) {
+        use crucysian_storage::{combat::LossDebris, space_events::{EventResult, SpaceEvent}};
+        let Some((space, owner)) = self.space.upgrade().zip(self.owner.upgrade()) else { return };
         let work = space.work.clone();
-        work.submit(move || {
-            let character = loss.character_id;
-            match space.storage.lose_security(loss) {
-                Ok(rating) => space.tell_standing(&owner, character, loss.faction, rating),
-                Err(error) => eprintln!("space: security loss of {character} not recorded: {error:#}"),
+        let _ = work.submit(move || {
+            let character = event.character();
+            let saved = match space.storage.record_space_event(operation, Arc::clone(&event)) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    eprintln!("space: event for {character} awaiting retry: {error:#}");
+                    return;
+                }
+            };
+            let ack = match (event.as_ref(), saved) {
+                (SpaceEvent::MissionKill(kill), EventResult::MissionKill) =>
+                    system::EventAck::mission(kill),
+                (SpaceEvent::Bounty(_), EventResult::Bounty)
+                | (SpaceEvent::Wreck(_), EventResult::Wreck(None)) => system::EventAck::Recorded,
+                (SpaceEvent::Standing(loss), EventResult::Standing(rating)) =>
+                    system::EventAck::Standing { faction: loss.faction, rating },
+                (SpaceEvent::Wreck(wreck), EventResult::Wreck(Some(container))) => {
+                    match space.standing_debris(LossDebris { container, empty: container.emptied }, wreck.position) {
+                        Ok(standing) => system::EventAck::Wreck(Box::new(standing)),
+                        Err(error) => {
+                            eprintln!("space: wreck {} awaiting publication: {error:#}", container.item_id);
+                            return;
+                        }
+                    }
+                }
+                _ => unreachable!("space event receipt must match its input"),
+            };
+            if done.send(ack).is_ok() {
+                // A full command queue only delays the wake. Evolve also polls receipts.
+                let _ = owner.try_send(Command::EventCommitted { character });
             }
-        }).is_ok()
+        });
     }
     fn search_ship(&self, search: crucysian_storage::customs::CustomsSearch) {
         let Some((space, owner)) = self.space.upgrade().zip(self.owner.upgrade()) else { return };
@@ -1188,9 +1253,6 @@ impl ProfileSink for ProfileWorker {
         let _ = work.submit(move || {
             if let Err(error) = space.customs_recheck(&owner, &search, &found) { eprintln!("space: customs search of ship {}: {error:#}", search.ship); }
         });
-    }
-    fn item_id(&self) -> Option<u64> {
-        self.space.upgrade()?.spare_ids.take()
     }
     fn mine(&self, job: system::MiningJob) -> bool {
         let Some((space, owner)) = self.space.upgrade().zip(self.owner.upgrade()) else { return false };
@@ -1310,21 +1372,7 @@ impl ProfileSink for ProfileWorker {
     }
     fn checkpoint(&self, samples: Vec<Checkpoint>, done: oneshot::Sender<bool>) {
         let Some(space) = self.space.upgrade() else { return; };
-        let worker = Arc::clone(&space);
-        let _ = space.work.submit(move || {
-            let system = samples.first().map(|sample| sample.system);
-            let success = match worker.persist_combat_samples(samples, true) {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!("space: combat checkpoint will retry: {error:#}");
-                    false
-                }
-            };
-            let _ = done.send(success);
-            if success && let Some(system) = system {
-                let _ = worker.send_existing(system, Command::CheckpointProgress);
-            }
-        });
+        space.checkpoints.submit(&space, samples, done);
     }
     fn retire_container(&self, container: u64, at: i64, wreck_system: Option<u64>) -> bool {
         let Some((space, owner)) = self.space.upgrade().zip(self.owner.upgrade()) else { return false };
@@ -1379,6 +1427,23 @@ impl JumpPlan {
         }
     }
 }
+impl system::DepartureRefusal {
+    pub(crate) fn reply(self) -> Result<ServiceReply> {
+        match self {
+            Self::Missing => Ok(ServiceReply::public_error(PublicError::BadRequest)),
+            Self::Busy => Ok(ServiceReply::public_error(PublicError::Busy)),
+            Self::InWarp => refusal(UserErrorCode::Named(SHIP_IN_WARP), UserErrorArgs::None),
+            Self::Jumping => refusal(UserErrorCode::Named(SHIP_JUMPING), UserErrorArgs::None),
+            Self::TooFar(distance) => refusal(UserErrorCode::Named(NOT_CLOSE_ENOUGH_TO_DOCK), UserErrorArgs::Counts {
+                names: ["maxdist", "currdist"],
+                values: [INTERACTION_RANGE as i64, distance.max(0.0).round() as i64],
+            }),
+            Self::Criminal(time) => criminal_refusal("CantDockGlobalCriminalFlag", time),
+            Self::Cloaked => refusal(UserErrorCode::Named("CantDockWhileCloaked"), UserErrorArgs::None),
+        }
+    }
+}
+
 /// A refusal the client shows from its own message table.
 fn refusal(code: UserErrorCode, args: UserErrorArgs) -> Result<ServiceReply> {
     Ok(ServiceReply::user_error(UserError::new(code, args)?))
@@ -1576,11 +1641,8 @@ impl BoundService for SpaceService {
                     return self.abandon_loot(&profile, containers).await;
                 }
                 (b"UpdateStateRequest", 0) => {
-                    let space = self.self_arc()?;
                     let (system_id, character_id) = (binding.system_id, profile.character_id);
-                    self.work
-                        .submit(move || space.send_blocking(system_id, Command::Resync { character_id }))?
-                        .await??;
+                    self.flight_command(system_id, Command::Resync { character_id }).await?;
                     return Ok(none_reply());
                 }
                 (b"CmdGotoDirection", 3) => Order::GotoDirection([
@@ -1635,20 +1697,13 @@ impl BoundService for SpaceService {
                     return Ok(ServiceReply::public_error(PublicError::Unavailable));
                 }
             };
-            let space = self.self_arc()?;
             let system_id = binding.system_id;
-            let applied = self
-                .work
-                .submit(move || -> Result<_> {
-                    let (reply, done) = oneshot::channel();
-                    space.send_blocking(system_id, Command::Move { ship_id, order, reply })?;
-                    let applied = done.blocking_recv().map_err(|_| anyhow!("solar system stopped"))?;
-                    if let (Ok(()), Order::WarpTo { to: Place::Ball(target), .. }) = (&applied, order) {
-                        space.prefetch_gate_destination(system_id, target)?;
-                    }
-                    Ok(applied)
-                })?
-                .await??;
+            let (reply, done) = oneshot::channel();
+            self.flight_command(system_id, Command::Move { ship_id, order, reply }).await?;
+            let applied = done.await.map_err(|_| anyhow!("solar system stopped"))?;
+            if let (Ok(()), Order::WarpTo { to: Place::Ball(target), .. }) = (&applied, order) {
+                self.prefetch_gate_destination(system_id, target)?;
+            }
             Ok(match applied {
                 Ok(()) => none_reply(),
                 Err(system::MoveRefusal::Criminal(time)) => criminal_refusal("CantWarpAwayGlobalCriminalFlag", time)?,

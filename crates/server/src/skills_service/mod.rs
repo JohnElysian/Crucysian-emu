@@ -63,8 +63,15 @@ pub trait SkillUpdateWake: Send + Sync + 'static {
         -> Result<Box<dyn crate::service_registry::ReplyCommit>> {
         anyhow::bail!("skill retarget admission unavailable")
     }
-    fn subscribe_drain(&self) -> Result<tokio::sync::watch::Receiver<u64>> {
+    fn subscribe_drain(&self, _: OutboundIdentity) -> Result<tokio::sync::watch::Receiver<u64>> {
         anyhow::bail!("skill drain notifications unavailable")
+    }
+    /// Required wake for a caller waiting on committed skills. The caller
+    /// bounds admission with the same deadline as the publication it needs.
+    fn request_drain(&self, identity: OutboundIdentity, selected: crate::outbound::SelectedIdentity)
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        self.wake_selected(identity, selected);
+        Box::pin(std::future::ready(Ok(())))
     }
     /// Ask the worker to publish a selected character's pending frontier. Best
     /// effort: a full wake queue already has the worker draining it.
@@ -82,7 +89,7 @@ pub(crate) async fn drain_dogma_frontier(
     selected: crate::outbound::SelectedIdentity,
     deadline: tokio::time::Instant,
 ) -> Result<bool> {
-    let mut changes = updates.subscribe_drain()?;
+    let mut changes = updates.subscribe_drain(identity)?;
     loop {
         if hub.live_selected(identity) != Some(selected) {
             return Ok(false);
@@ -104,7 +111,10 @@ pub(crate) async fn drain_dogma_frontier(
             return Ok(hub.live_selected(identity) == Some(selected));
         }
         // Waiting alone cannot finish: make sure this frontier is being published.
-        updates.wake_selected(identity, selected);
+        match tokio::time::timeout_at(deadline, updates.request_drain(identity, selected)).await {
+            Ok(admitted) => admitted?,
+            Err(_) => return Ok(false),
+        }
         let notified = async {
             loop {
                 let capacity_revision = hub.capacity_revision();
@@ -149,7 +159,7 @@ mod drain_tests {
         fn wake_training(&self, _: OutboundIdentity, _: u64, _: u64, _: Option<u64>) -> Result<()> {
             Ok(())
         }
-        fn subscribe_drain(&self) -> Result<watch::Receiver<u64>> {
+        fn subscribe_drain(&self, _: OutboundIdentity) -> Result<watch::Receiver<u64>> {
             let receiver = self.generation.subscribe();
             let _ = self.subscribed.send(());
             Ok(receiver)
@@ -480,12 +490,12 @@ impl SkillService {
                 expected_context_revision: Some(profile.context_revision),
             };
         // Read actions obtain their authoritative snapshot in their own arm.
-        // Only edits need a prior revision/queue. Avoid reading all skills and
+        // Only edits need a prior revision. Avoid reading all skills and
         // scheduling another worker merely to discard that first snapshot.
         let (revision, before) = if matches!(action, Action::Queue | Action::End | Action::RemapInfo | Action::History) {
             (0, None)
         } else {
-            let needs_facts = matches!(action, Action::Append(_) | Action::StartItem { .. });
+            let needs_facts = matches!(action, Action::StartItem { .. });
             let initial = self.work.submit(move || {
                 if needs_facts {
                     let snapshot = storage.current_skills_snapshot(request, rules)?;
@@ -525,7 +535,7 @@ impl SkillService {
             let action = action.clone();
             let job = self.work.submit(move || -> Result<_> {
                 // Zero is unused by the read-only arms. Edits validate their
-                // captured revision atomically; only append/item-start need facts.
+                // captured revision atomically; only item-start needs facts.
                 let (snapshot, graph) = match action {
                     // Answered before any skill transaction (`execute`).
                     Action::AttributeModifiers(_) => {
@@ -562,21 +572,10 @@ impl SkillService {
                         )?,
                         wire::none(),
                     ),
-                    Action::Append(entry) => {
-                        let mut queue = before.as_ref().context("skill edit baseline missing")?.queue.clone();
-                        queue.push(entry);
-                        (
-                            storage.replace_skill_queue(
-                                QueueUpdate {
-                                    request,
-                                    expected_revision: revision,
-                                    queue,
-                                },
-                                Arc::clone(&rules),
-                            )?,
-                            wire::none(),
-                        )
-                    }
+                    Action::Append(entry) => (
+                        storage.append_skill_queue(request, revision, entry, Arc::clone(&rules))?,
+                        wire::none(),
+                    ),
                     Action::StartType(type_id) => (
                         storage.start_skill_training(
                             request,

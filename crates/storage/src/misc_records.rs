@@ -91,6 +91,17 @@ pub const PETITION_ESCALATED: i64 = 4;
 pub const PETITION_CLOSED: i64 = 5;
 pub const PETITION_CANCELLED: i64 = 6;
 
+/// Another member can remove a shared folder after the picker opened.
+/// Resolve it in the same transaction that assigns the bookmark.
+fn require_folder(tx: &Transaction<'_>, owner: i64, folder: Option<i64>) -> Result<()> {
+    let Some(folder) = folder else { return Ok(()) };
+    let exists: bool = tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM owner_bookmark_folders WHERE folder_id=?1 AND owner_id=?2)",
+    )?.query_row(params![folder, owner], |r| r.get(0))?;
+    if !exists { return Err(Error::NotFound); }
+    Ok(())
+}
+
 fn place_of(tx: &Transaction<'_>, item: i64) -> Result<BookmarkPlace> {
     let station: Option<(i64, f64, f64, f64, i64)> = tx
         .prepare_cached("SELECT typeID,x,y,z,solarSystemID FROM static_npcStations WHERE stationID=?1")?.query_row([item],
@@ -140,6 +151,7 @@ impl Storage {
         super::fits(&new.memo, BOOKMARK_MEMO, "bookmark label too long")?;
         super::fits(&new.note, BOOKMARK_NOTE, "bookmark note too long")?;
         self.record_edit(move |tx| {
+            require_folder(tx, new.owner, new.folder)?;
             let place = match new.spot {
                 Some(spot) => spot,
                 None => place_of(tx, new.item)?,
@@ -191,6 +203,7 @@ impl Storage {
         super::fits(&memo, BOOKMARK_MEMO, "bookmark label too long")?;
         super::fits(&note, BOOKMARK_NOTE, "bookmark note too long")?;
         self.record_edit(move |tx| {
+            require_folder(tx, owner, folder)?;
             let changed = tx.prepare_cached("UPDATE owner_bookmarks SET memo=?3,note=?4,folder_id=?5 WHERE bookmark_id=?1 AND owner_id=?2")?.execute(params![bookmark, owner, memo, note, folder],
             )?;
             if changed == 0 {
@@ -251,6 +264,7 @@ impl Storage {
         ids: Vec<i64>,
     ) -> Result<Vec<i64>> {
         self.record_edit(move |tx| {
+            require_folder(tx, owner, folder)?;
             let mut moved = Vec::with_capacity(ids.len());
             for bookmark in ids {
                 if tx.prepare_cached("UPDATE owner_bookmarks SET folder_id=?3 WHERE bookmark_id=?1 AND owner_id=?2")?.execute(params![bookmark, owner, folder],
@@ -273,6 +287,7 @@ impl Storage {
         now: i64,
     ) -> Result<Vec<i64>> {
         self.record_edit(move |tx| {
+            require_folder(tx, owner, folder)?;
             let mut created = Vec::with_capacity(ids.len());
             for bookmark in ids {
                 let changed = tx.prepare_cached("INSERT INTO owner_bookmarks(owner_id,creator_id,item_id,type_id,memo,note,created_filetime,x,y,z,location_id,folder_id)
@@ -471,6 +486,34 @@ pub mod queries {
 mod tests {
     use super::*;
     use crate::item_moves::tests::Pilot;
+
+    #[test]
+    fn every_bookmark_write_requires_a_current_folder_of_the_destination_owner() -> Result<()> {
+        let p = Pilot::new()?;
+        let me = p.character as i64;
+        let db = &p.db;
+        let folder = db.create_bookmark_folder(me, me, "目的地".into())?;
+        let other = db.create_bookmark_folder(1_000_044, me, "共用".into())?;
+        let add = |folder| db.add_bookmark(NewBookmark {
+            owner: me, creator: me, item: 7,
+            spot: Some(BookmarkPlace { item_id: 7, type_id: 5, x: 1.0e9, y: -2.5, z: 3.0e11, location_id: 7 }),
+            memo: "帰還".into(), note: String::new(), folder, now: 100,
+        });
+        let (mark, _) = add(Some(folder))?;
+        assert_eq!(db.move_bookmarks_to_folder(me, None, vec![mark])?, [mark]);
+        assert_eq!(db.delete_bookmark_folder(me, folder, None, None)?, (true, vec![]));
+        for missing in [Some(folder), Some(other)] {
+            assert!(matches!(add(missing), Err(Error::NotFound)));
+            assert!(matches!(db.update_bookmark(mark, me, "変更".into(), String::new(), missing), Err(Error::NotFound)));
+            assert!(matches!(db.copy_bookmarks(me, me, missing, vec![mark], [me, 1_000_044], 101), Err(Error::NotFound)));
+            assert!(matches!(db.move_bookmarks_to_folder(me, missing, vec![mark]), Err(Error::NotFound)));
+        }
+        let marks = db.read_rows(queries::BOOKMARKS, vec![me.into()])?;
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0][4], rusqlite::types::Value::Text("帰還".into()));
+        assert_eq!(marks[0][11], rusqlite::types::Value::Null);
+        Ok(())
+    }
 
     #[test]
     fn a_bookmark_leads_its_owner_back_to_the_spot_and_nobody_else() -> Result<()> {

@@ -1,6 +1,43 @@
 //! Actual wall-clock timestamps in the target's Windows FILETIME unit.
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "day-test")]
+pub mod exercise;
+
+/// Only the separately compiled, isolated day test has an alternate calendar.
+/// Production and any uninitialised test process read the operating system.
+#[inline]
+pub fn calendar() -> SystemTime {
+    #[cfg(feature = "day-test")]
+    if let Some(time) = exercise::calendar() {
+        return time;
+    }
+    SystemTime::now()
+}
+
+/// Convert a gameplay wait to scheduler time. Socket and watchdog deadlines
+/// must never use this conversion.
+#[inline]
+pub fn game_wait(d: std::time::Duration) -> std::time::Duration {
+    #[cfg(feature = "day-test")]
+    {
+        let now = std::time::Instant::now();
+        if let Some(at) = exercise::after(now, d) {
+            return at.saturating_duration_since(now);
+        }
+    }
+    d
+}
+
+#[inline]
+pub fn game_elapsed(start: std::time::Instant, end: std::time::Instant) -> Option<std::time::Duration> {
+    #[cfg(feature = "day-test")]
+    if let Some(span) = exercise::elapsed(start, end) {
+        return Some(span);
+    }
+    end.checked_duration_since(start)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClockError {
     #[error("wall clock is before the Unix epoch")]
@@ -23,7 +60,7 @@ pub fn unix_seconds(filetime: u64) -> i64 {
 }
 
 pub fn filetime_now() -> Result<u64, ClockError> {
-    let elapsed = SystemTime::now()
+    let elapsed = calendar()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ClockError::BeforeUnixEpoch)?;
     let value = (u128::from(elapsed.as_secs()) + UNIX_EPOCH_SECONDS) * u128::from(FILETIME_SECOND)

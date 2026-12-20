@@ -207,6 +207,7 @@ pub struct HostConfig {
     /// Reviewed period epic-arc starters and actual agent locations.
     pub epic_arcs_receipt: Option<PathBuf>,
     pub agent_locations_receipt: Option<PathBuf>,
+    pub dungeon_pack: Option<PathBuf>,
     pub certificates_receipt: Option<PathBuf>,
     /// Explicit approved economic seed and capture receipt, not historical prices.
     pub insurance_seed: Option<(PathBuf, PathBuf)>,
@@ -238,6 +239,8 @@ pub struct PreparedHost {
     report: Json,
     logins: LoginRegistry,
     skill_updates: Option<Arc<SkillUpdatePump>>,
+    bounty_payouts: Option<crate::space::bounties::Payouts>,
+    space_meter: Option<Arc<crate::space::performance::Meter>>,
     portraits: Arc<PortraitUploadService>,
     media: Arc<crate::client_media::ClientMedia>,
     maintenance_clock: Arc<crate::docked_maintenance::MaintenanceClock>,
@@ -706,12 +709,20 @@ impl PreparedHost {
             .methods,
         );
         let agent_count = agents.len();
+        let missions=config.dungeon_pack.as_deref().map(|path| -> Result<_> {
+            ensure!(agents.has_period_locations() && config.station_undock.is_some(),
+                "Security missions require agent locations and station undock data");
+            let catalog=crate::missions::catalog::Catalog::load(path,&storage)?;
+            Ok(Arc::new(crate::missions::Missions::new(
+                catalog,storage.clone(),work.clone(),Arc::clone(&outbound),limits,
+                Arc::clone(&inventory_descriptor),Arc::clone(&inventory_types))))
+        }).transpose()?;
         let agent_service = Arc::new(AgentService::new(
             storage.clone(),
             Arc::clone(&strings),
             Arc::clone(&agents),
             limits,
-        )?);
+        )?.with_missions(missions.clone()));
         let (agent_wire_bytes, agent_graph_heap_bytes) =
             agent_service.prepared_reply_sizes(limits)?;
         bound_services.push((BoundServiceKind::Agent, agent_service.clone()));
@@ -725,7 +736,7 @@ impl PreparedHost {
                     work.clone(),
                     Arc::clone(&strings),
                     limits,
-                )?),
+                )?.with_catalog(missions.as_ref().map(|m|Arc::clone(&m.catalog)))),
             )
             .methods,
         );
@@ -1186,13 +1197,8 @@ impl PreparedHost {
                 crate::character_selection::DEVELOPMENT_BIOMASS_DELAY_SECONDS,
             );
         }
-        let characters = Arc::new(characters);
         let authentication = Arc::new(AuthenticationService::new(None, Arc::clone(&strings))?);
-        let mut character_registration = registration(
-            "charUnboundMgr",
-            crate::character_selection::CHARACTER_SELECTION_METHODS,
-            characters,
-        );
+        let mut character_methods = Vec::new();
         let catalog_enabled = config.catalog_receipt.is_some();
         let mut portrait_registration = None;
         let mut appearance_registration = None;
@@ -1213,6 +1219,8 @@ impl PreparedHost {
             ));
         }
         let mut skill_updates = None;
+        let mut bounty_payouts = None;
+        let mut space_meter = None;
         if let Some(path) = &config.catalog_receipt {
             use std::io::Read;
             let mut receipt = Vec::new();
@@ -1255,6 +1263,7 @@ impl PreparedHost {
                 let clock = Arc::new(crucysian_domain::simulation_clock::SimulationClock::new(
                     storage.begin_simulation_clock(i64::try_from(crate::clock::filetime_now()?)?)?,
                 )?);
+                characters = characters.with_training(Arc::clone(&skill_rules), Arc::clone(&clock));
                 let aggression = Arc::new(AggressionService::new(
                     storage.clone(),
                     work.clone(),
@@ -1367,6 +1376,7 @@ impl PreparedHost {
                         limits,
                         Arc::clone(&inventory_descriptor),
                         Arc::clone(&inventory_types),
+                        Arc::clone(&chat),
                     ),
                 );
                 faction_war.install_transitions(Arc::clone(&membership_transitions))?;
@@ -1393,6 +1403,22 @@ impl PreparedHost {
                         )
                         .methods,
                     );
+                let factory = Arc::new(crate::manufacturing::Manufacturing {
+                    storage: storage.clone(),
+                    work: work.clone(),
+                    catalog: storage.prepare_manufacturing()?,
+                    skills: Arc::clone(&skill_rules),
+                    clock: Arc::clone(&clock),
+                    updates: updates.clone(),
+                    hub: Arc::clone(&outbound),
+                    descriptor: Arc::clone(&inventory_descriptor),
+                    types: Arc::clone(&inventory_types),
+                    strings: Arc::clone(&strings),
+                    limits,
+                    quotes: Arc::default(),
+                });
+                docked_registrations.push(registration("ramProxy", crate::manufacturing::RAM, factory.clone()));
+                docked_registrations.push(registration("factory", crate::manufacturing::FACTORY, factory.clone()));
                 let reprocessing = Arc::new(ReprocessingService::new(
                     storage.clone(),
                     work.clone(),
@@ -1501,6 +1527,19 @@ impl PreparedHost {
                             config.max_sessions,
                         )?;
                         station_lifecycle.install_space(Arc::clone(&space))?;
+                        if let Some(membership) = &installed_membership {
+                            membership.install_space(&space)?;
+                        }
+                        if let Some(missions)=&missions{
+                            space.mission_catalog.set(Arc::clone(&missions.catalog)).ok().context("mission catalog already installed")?;
+                            missions.space.set(Arc::downgrade(&space)).ok().context("mission space already installed")?;
+                            docked_registrations.push(registration("keeper",&["ActivateAccelerationGate"],Arc::new(crate::space::Keeper(Arc::clone(&space)))));
+                        }
+                        space_meter = Some(Arc::clone(&space.performance));
+                        let payouts = crate::space::bounties::Payouts::new(
+                            storage.clone(), work.clone(), Arc::clone(&outbound),
+                        );
+                        bounty_payouts = Some(if missions.is_some() { payouts.with_missions(&space) } else { payouts });
                         dogma.install_space(&space)?;
                         aggression.install_space(&space)?;
                         locations.install_space(&space)?;
@@ -1602,11 +1641,10 @@ impl PreparedHost {
                     Arc::clone(&dogma),
                     limits,
                 )?);
-                character_registration.methods.extend(
+                character_methods.extend(
                     registration("charUnboundMgr", CHARACTER_DETAIL_METHODS, details).methods,
                 );
-                character_registration
-                    .methods
+                character_methods
                     .extend(registration("charUnboundMgr", &["SelectCharacterID"], entry).methods);
                 bound_services.push((BoundServiceKind::Dogma, dogma.clone()));
                 docked_registrations.push(registration(
@@ -1823,6 +1861,7 @@ impl PreparedHost {
                     storage.clone(),
                     Arc::clone(&item_index),
                     Arc::clone(&inventory_descriptor),
+                    factory,
                     Arc::clone(&strings),
                     limits,
                 )?);
@@ -1831,11 +1870,11 @@ impl PreparedHost {
                     registration("charMgr", crate::asset_service::ASSET_METHODS, assets).methods,
                 );
                 appearance_registration = Some(character_manager);
-                character_registration.methods.extend(
+                character_methods.extend(
                     registration("charUnboundMgr", &["CreateCharacterWithDoll"], creation).methods,
                 );
             }
-            character_registration.methods.extend(
+            character_methods.extend(
                 registration(
                     "charUnboundMgr",
                     &["GetCharCreationInfo", "GetCharNewExtraCreationInfo"],
@@ -1844,6 +1883,12 @@ impl PreparedHost {
                 .methods,
             );
         }
+        let mut character_registration = registration(
+            "charUnboundMgr",
+            crate::character_selection::CHARACTER_SELECTION_METHODS,
+            Arc::new(characters),
+        );
+        character_registration.methods.extend(character_methods);
         let mut localization = registration(
             "localizationServer",
             LOCALIZATION_METHODS,
@@ -2217,6 +2262,8 @@ impl PreparedHost {
             report,
             logins,
             skill_updates,
+            bounty_payouts,
+            space_meter,
             portraits,
             media,
             maintenance_clock,
@@ -2239,6 +2286,8 @@ impl PreparedHost {
             report,
             logins,
             skill_updates,
+            bounty_payouts,
+            space_meter,
             portraits,
             media,
             maintenance_clock,
@@ -2365,6 +2414,10 @@ impl PreparedHost {
             },
         });
         let _maintenance_task = maintenance_clock.start();
+        // Preparation runs synchronously before main creates the runtime.
+        // Only a serving host owns a clock, never a services check.
+        let _bounty_task = bounty_payouts.map(crate::space::bounties::Payouts::start);
+        let _space_reporter = space_meter.and_then(crate::space::performance::Meter::start);
         if let Some(updates) = &skill_updates
             && let Err(error) = updates.start()
         {

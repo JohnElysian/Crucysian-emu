@@ -1,11 +1,12 @@
 //! Bounded combat snapshots and the pause that orders a fitting change between
 //! the last shot against its old slot and the first shot against its new one.
-use super::{SystemTask, id};
+use super::{DepartureRefusal, SystemTask, id, law::SECOND};
 use crucysian_storage::combat_checkpoint::{Checkpoint, MAX_CHECKPOINT_BATCH};
 use std::collections::BTreeSet;
 use tokio::sync::oneshot;
 
-const CHECKPOINT_INTERVAL: i64 = 60 * 10_000_000;
+const CHECKPOINT_SECONDS: u64 = 60;
+const CHECKPOINT_INTERVAL: i64 = CHECKPOINT_SECONDS as i64 * SECOND;
 
 pub(super) struct Checkpoints {
     next_at: i64,
@@ -20,13 +21,28 @@ struct Pending {
 }
 
 impl Checkpoints {
-    pub(super) fn new(anchor: i64) -> Self {
+    pub(super) fn new(anchor: i64, system: u64) -> Self {
+        // All solar systems share a clock and a storage writer. Distribute
+        // their routine saves over the minute, keeping the first deadline
+        // no later than before. Urgent changes go directly into the queue.
+        let offset = (1 + system % CHECKPOINT_SECONDS) as i64 * SECOND;
         Self {
-            next_at: anchor.saturating_add(CHECKPOINT_INTERVAL),
+            next_at: anchor.saturating_add(offset),
             dirty: BTreeSet::new(),
             queued: BTreeSet::new(),
             in_flight: None,
         }
+    }
+
+    fn periodic_due(&mut self, now: i64) -> bool {
+        if now < self.next_at {
+            return false;
+        }
+        // A late wake or a newly loaded system needs one current snapshot.
+        // Keep the original slot without replaying elapsed intervals.
+        let late = now.saturating_sub(self.next_at) % CHECKPOINT_INTERVAL;
+        self.next_at = now.saturating_add(CHECKPOINT_INTERVAL - late);
+        true
     }
 
     pub(super) fn mark(&mut self, ship: u64, urgent: bool) {
@@ -93,40 +109,63 @@ impl SystemTask {
         Some(checkpoint)
     }
 
+    // Both the cheap preview and the final capture use the owning park's
+    // current state. Reaching a station's surface need not end a warp.
+    fn check_departure(&self, ship: u64) -> Result<(), DepartureRefusal> {
+        let info = self.ships.get(&ship).ok_or(DepartureRefusal::Missing)?;
+        let seat = self.combat.seats.get(&id(ship)).ok_or(DepartureRefusal::Missing)?;
+        if info.fitting.is_some() || seat.dying {
+            return Err(DepartureRefusal::Busy);
+        }
+        if self.park.in_warp(id(ship)) {
+            return Err(DepartureRefusal::InWarp);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_dock(&self, ship: u64, station: u64) -> Result<(), DepartureRefusal> {
+        let facts = self.statics.stations.get(&station).ok_or(DepartureRefusal::Missing)?;
+        self.check_departure(ship)?;
+        if self.ships[&ship].jumping {
+            return Err(DepartureRefusal::Jumping);
+        }
+        let ball = self.park.ball(id(ship)).ok_or(DepartureRefusal::Missing)?;
+        let (centre, radius) = (facts.row.position, facts.row.radius);
+        if !super::within_interaction_range(ball, centre, radius) {
+            return Err(DepartureRefusal::TooFar(super::surface_distance(ball, centre, radius)));
+        }
+        if let Some(time) = self.criminal_seconds(ship) {
+            return Err(DepartureRefusal::Criminal(time));
+        }
+        if self.hidden(id(ship)) {
+            return Err(DepartureRefusal::Cloaked);
+        }
+        Ok(())
+    }
+
     pub(super) fn pause_departure(
         &mut self,
         ship: u64,
         station: Option<u64>,
-    ) -> Option<(Checkpoint, super::SeatEntry)> {
-        let info = self.ships.get(&ship)?;
-        let seat = self.combat.seats.get(&id(ship))?;
-        if info.fitting.is_some() || seat.dying || self.park.in_warp(id(ship)) {
-            return None;
-        }
+    ) -> Result<(Checkpoint, super::SeatEntry), DepartureRefusal> {
         if let Some(station) = station {
-            let facts = self.statics.stations.get(&station)?;
-            if info.jumping || self.criminal_seconds(ship).is_some()
-                || !super::within_interaction_range(
-                    self.park.ball(id(ship))?,
-                    facts.row.position,
-                    facts.row.radius,
-                )
-            {
-                return None;
+            self.check_dock(ship, station)?;
+        } else {
+            self.check_departure(ship)?;
+            if !self.ships[&ship].jumping {
+                return Err(DepartureRefusal::Busy);
             }
-        } else if !info.jumping {
-            return None;
         }
-        let entry = seat.entry(self.now);
-        let checkpoint = self.capture_combat(ship, true)?;
-        self.ships.get_mut(&ship)?.fitting = Some(FittingPause {
+        let entry = self.combat.seats[&id(ship)].entry(self.now);
+        let checkpoint = self.capture_combat(ship, true).ok_or(DepartureRefusal::Missing)?;
+        self.ships.get_mut(&ship).ok_or(DepartureRefusal::Missing)?.fitting = Some(FittingPause {
             token: checkpoint.sequence,
             departing: true,
             refitting: false,
             capacitor: None,
             due: Vec::new(),
         });
-        Some((checkpoint, entry))
+        Ok((checkpoint, entry))
     }
 
     pub(super) fn departure_in_progress(&self, ship: i64) -> bool {
@@ -184,8 +223,7 @@ impl SystemTask {
     }
 
     pub(super) fn checkpoint_due(&mut self) {
-        if self.now.0 >= self.checkpoints.next_at {
-            self.checkpoints.next_at = self.now.0.saturating_add(CHECKPOINT_INTERVAL);
+        if self.checkpoints.periodic_due(self.now.0) {
             self.checkpoints.queued.extend(self.ships.keys().copied());
         }
         if let Some(pending) = &mut self.checkpoints.in_flight {
@@ -249,5 +287,33 @@ impl SystemTask {
                 receipt,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routine_saves_spread_over_the_minute_without_delaying_urgent_work() {
+        let anchor = 1_234_567_891;
+        let mut due = [0usize; CHECKPOINT_SECONDS as usize];
+        for id in 30_000_000..30_000_120 {
+            let mut c = Checkpoints::new(anchor, id);
+            let first = c.next_at;
+            assert!(first > anchor && first <= anchor + CHECKPOINT_INTERVAL);
+            due[((first - anchor) / SECOND - 1) as usize] += 1;
+            c.mark(11, true);
+            c.mark(12, false);
+            assert!(!c.periodic_due(first - 1));
+            assert_eq!(c.queued.iter().copied().collect::<Vec<_>>(), [11]);
+            assert!(c.periodic_due(first));
+            assert_eq!(c.next_at, first + CHECKPOINT_INTERVAL);
+            let wake = first + 8 * CHECKPOINT_INTERVAL + SECOND / 2;
+            assert!(c.periodic_due(wake));
+            assert!(!c.periodic_due(wake));
+            assert_eq!(c.next_at, first + 9 * CHECKPOINT_INTERVAL);
+        }
+        assert_eq!(due, [2; CHECKPOINT_SECONDS as usize]);
     }
 }

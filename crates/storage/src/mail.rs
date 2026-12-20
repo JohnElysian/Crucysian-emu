@@ -664,6 +664,18 @@ fn list_origin(tx: &Transaction<'_>, character: i64) -> Result<()> {
     }
     Ok(())
 }
+/// Deleted lists keep their membership rows for history. The subscription
+/// limit counts the same lists as GetJoinedLists, both for creating and joining.
+fn require_subscription_slot(tx: &Transaction<'_>, character: i64) -> Result<()> {
+    let count: i64 = tx.prepare_cached(
+        "SELECT count(*) FROM mailing_list_members m JOIN mailing_lists l USING(list_id)
+         WHERE m.character_id=?1 AND l.deleted=0",
+    )?.query_row([character], |r| r.get(0))?;
+    if count >= 1000 {
+        return Err(Error::Conflict("mailing list subscription bound"));
+    }
+    Ok(())
+}
 fn decode_list(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailingList> {
     Ok(MailingList {
         id: read_u64(r, 0)?,
@@ -718,12 +730,7 @@ impl Storage {
             owner(&tx, who)?;
             let character = id(who.character)?;
             list_origin(&tx, character)?;
-            let count: i64 = tx.prepare_cached("SELECT count(*) FROM mailing_list_members WHERE character_id=?1")?.query_row([character],
-                |r| r.get(0),
-            )?;
-            if count >= 1000 {
-                return Err(Error::Conflict("mailing list subscription bound"));
-            }
+            require_subscription_slot(&tx, character)?;
             let list: i64 = tx.prepare_cached("SELECT next_id FROM mailing_list_sequence WHERE singleton=1")?.query_row([],
                 |r| r.get(0),
             )?;
@@ -769,9 +776,7 @@ impl Storage {
             if let Some(role) = previous {
                 list.role = role;
             } else {
-                let subscriptions: i64 = tx.prepare_cached("SELECT count(*) FROM mailing_list_members WHERE character_id=?1")?.query_row([character], |r| r.get(0),
-                )?;
-                if subscriptions >= 1000 { return Err(Error::Conflict("mailing list subscription bound")); }
+                require_subscription_slot(&tx, character)?;
                 let access: Option<i64> = tx.prepare_cached("SELECT access FROM mailing_list_access WHERE list_id=?1 AND entity_id=?2")?.query_row(params![id(list.id)?,character], |r|r.get(0),
                 ).optional()?;
                 if access.unwrap_or(list.default_access as i64) != 1 || list.mail_cost != 0 {
@@ -1024,6 +1029,36 @@ impl Storage {
 mod usage_tests {
     use super::*;
     use crate::contact_bookmarks::{Contact, ContactBookmarksRequest, ContactMutation};
+
+    #[test]
+    fn deleting_a_list_frees_a_slot_for_both_creation_and_joining() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::characters::tests::fixture(&dir.path().join("lists.sqlite"))?;
+        let pilot = |account, name, nonce| -> Result<_> {
+            let p = db.create_character_transaction(crate::characters::tests::command(account, name, nonce))?;
+            Ok(MailOwner { account, character: p.character_id, context_revision: 1 })
+        };
+        let owner = pilot(1, "Mail Sender", 1)?;
+        let other = pilot(2, "Mail Receiver", 2)?;
+        let key = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let create = |who, s: &str| {
+            db.create_mailing_list(who, s.to_owned(), key(s), 1, 1, 0, 99, Arc::new(|| Ok(Box::new(()))))
+        };
+        create(other, "公開")?;
+        let mut last = 0;
+        for i in 0..1000 { last = create(owner, &format!("list{i}"))?; }
+        let join = || db.join_mailing_list(owner, key("公開"), 101, |_| Ok(()));
+        assert!(matches!(join(), Err(Error::Conflict("mailing list subscription bound"))));
+        db.delete_mailing_list(owner, last, |_| Ok(()))?;
+        assert_eq!(db.joined_mailing_lists(owner)?.0.len(), 999);
+        let new = create(owner, "新規")?;
+        assert!(matches!(join(), Err(Error::Conflict("mailing list subscription bound"))));
+        db.delete_mailing_list(owner, new, |_| Ok(()))?;
+        join()?;
+        join()?;
+        assert_eq!(db.joined_mailing_lists(owner)?.0.len(), 1000);
+        Ok(())
+    }
 
     #[test]
     fn mailbox_usage_tracks_committed_deliveries_and_reconciles() -> Result<()> {

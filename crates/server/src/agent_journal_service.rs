@@ -1,8 +1,7 @@
 //! Selected-character mission/research journal projection for agentMgr.
 //!
-//! Only an explicitly initialized new-character empty state is supported.
-//! No mission creation, completion, research progression or legacy inference
-//! is implemented by this handler.
+//! Active assignments share the journal origin and revision guard. Research
+//! retains its initial empty domain.
 use crate::{
     blocking_work::BlockingWork,
     inventory_service::same_inventory_context,
@@ -24,6 +23,8 @@ pub struct AgentJournalService {
     work: BlockingWork,
     strings: Arc<[Vec<u8>]>,
     empty: Arc<Graph>,
+    limits: Limits,
+    catalog: Option<Arc<crate::missions::catalog::Catalog>>,
 }
 impl AgentJournalService {
     pub fn new(
@@ -40,11 +41,17 @@ impl AgentJournalService {
             storage,
             work,
             strings,
+            limits,
+            catalog:None,
             empty: Arc::new(project_empty(
                 AgentJournalContents::InitializedEmpty,
                 limits,
             )?),
         })
+    }
+    pub(crate) fn with_catalog(mut self,catalog:Option<Arc<crate::missions::catalog::Catalog>>)->Self{
+        self.catalog=catalog;
+        self
     }
 }
 impl ServiceHandler for AgentJournalService {
@@ -83,6 +90,8 @@ impl ServiceHandler for AgentJournalService {
             let db = self.storage.clone();
             let expected = Arc::clone(&selected);
             let graph = Arc::clone(&self.empty);
+            let catalog=self.catalog.clone();
+            let limits=self.limits;
             let (graph, guard) = self
                 .work
                 .submit(move || -> Result<_> {
@@ -92,10 +101,14 @@ impl ServiceHandler for AgentJournalService {
                         expected_context_revision: expected.context_revision,
                     })?;
                     ensure!(
-                        snapshot.contents == AgentJournalContents::InitializedEmpty
-                            && same_inventory_context(&expected, &snapshot.profile),
+                        same_inventory_context(&expected, &snapshot.profile),
                         "agent journal selected context changed"
                     );
+                    let graph=match &snapshot.contents{
+                        AgentJournalContents::InitializedEmpty=>graph,
+                        AgentJournalContents::Missions(missions)=>Arc::new(crate::missions::journal(
+                            catalog.as_deref().context("missing installed mission data")?,missions,limits)?),
+                    };
                     let (current, guard) = db.reserve_character_publication(
                         expected.account_id,
                         expected.character_id,

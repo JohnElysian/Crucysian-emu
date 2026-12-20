@@ -1,11 +1,11 @@
 //! Native-compatible CryptoAPI primitives. Inputs are already marshalled by the wire layer.
 //! Build 360229 Crypto.py supplies 3DES/CBC, zero default IV and per-message final padding.
 use anyhow::{Context, Result, bail, ensure};
-use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, InnerIvInit, KeyInit, block_padding::Pkcs7};
 use crucysian_domain::compatibility::NETWORK_KEY_BITS;
 use rsa::{PrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
 use std::{fs, path::Path};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub struct NetworkIdentity(PrivateKey);
 impl NetworkIdentity {
@@ -32,6 +32,12 @@ impl NetworkIdentity {
         Ok(out)
     }
     pub fn unwrap_session(&self, blob: &[u8]) -> Result<SessionCipher> {
+        let bytes = self.unwrap_material(blob)?;
+        let schedule = des::TdesEde3::new_from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid session key"))?;
+        Ok(SessionCipher { schedule })
+    }
+    fn unwrap_material(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         // BLOBHEADER followed by ALG_ID then little-endian RSA PKCS#1 v1.5 ciphertext.
         ensure!(
             blob.len() == 12 + self.0.size(),
@@ -49,9 +55,7 @@ impl NetworkIdentity {
                 .context("Session-key unwrap failed")?,
         );
         ensure!(key.len() == 24, "Invalid 3DES session-key size");
-        let mut key_bytes = [0; 24];
-        key_bytes.copy_from_slice(&key);
-        Ok(SessionCipher { key: key_bytes })
+        Ok(key)
     }
     /// CryptoAPI signatures are little endian. Verification is never bypassed.
     pub fn sign_marshaled(&self, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -64,23 +68,23 @@ impl NetworkIdentity {
     }
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
+// The immutable cipher schedule belongs to this one connection and is
+// zeroized on drop by the library. CBC state is always fresh per frame.
+#[derive(ZeroizeOnDrop)]
 pub struct SessionCipher {
-    key: [u8; 24],
+    schedule: des::TdesEde3,
 }
 impl SessionCipher {
     /// Frame sizes are bounded by the caller's configured session limits.
     pub fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>> {
-        let cipher = cbc::Encryptor::<des::TdesEde3>::new_from_slices(&self.key, &[0; 8])
-            .map_err(|_| anyhow::anyhow!("Invalid session key"))?;
+        let cipher = cbc::Encryptor::inner_iv_init(&self.schedule, &Default::default());
         Ok(cipher.encrypt_padded_vec::<Pkcs7>(plain))
     }
     pub fn decrypt(&self, encrypted: &[u8]) -> Result<Vec<u8>> {
         if encrypted.is_empty() || !encrypted.len().is_multiple_of(8) {
             bail!("Invalid encrypted message length");
         }
-        let cipher = cbc::Decryptor::<des::TdesEde3>::new_from_slices(&self.key, &[0; 8])
-            .map_err(|_| anyhow::anyhow!("Invalid session key"))?;
+        let cipher = cbc::Decryptor::inner_iv_init(&self.schedule, &Default::default());
         cipher
             .decrypt_padded_vec::<Pkcs7>(encrypted)
             .map_err(|_| anyhow::anyhow!("Invalid encrypted message"))
@@ -154,7 +158,10 @@ mod tests {
             .unwrap_session(&bytes("session_simpleblob"))
             .unwrap();
         assert_eq!(
-            cipher.key.as_slice(),
+            identity
+                .unwrap_material(&bytes("session_simpleblob"))
+                .unwrap()
+                .as_slice(),
             &bytes("session_plaintext_blob")[12..]
         );
         assert_eq!(

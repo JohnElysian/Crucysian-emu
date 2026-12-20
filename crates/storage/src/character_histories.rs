@@ -122,7 +122,7 @@ pub struct SecurityChange {
 /// One crime's loss of security status, or of a faction's standing. `modification` is
 /// the client's own number for a standing change (`OnStandingsModified`, 00063:60-70):
 /// a negative one moves the rating that fraction of its way down to -10.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct SecurityLoss {
     pub character_id: u64,
     /// The faction that thinks less of the pilot; None: CONCORD (security status).
@@ -203,36 +203,30 @@ fn write_rating(tx: &Transaction<'_>, character: i64, entry: &SecurityEntry<'_>,
     Ok(())
 }
 
-impl Storage {
-    /// Take a crime's loss from the pilot's rating as it stands now, and return the
-    /// rating it leaves.
-    pub fn lose_security(&self, loss: SecurityLoss) -> Result<f64> {
-        let ints = loss.check()?;
-        let (character, occurred) = (id(loss.character_id)?, id(loss.occurred)?);
-        self.call(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if loss.faction.is_some() {
-                let rating = lose_standing(&tx, &loss)?;
-                tx.commit()?;
-                return Ok(rating);
-            }
-            let (old, journal): (f64, bool) = tx
-                .prepare_cached(
-                    "SELECT s.rating, EXISTS(SELECT 1 FROM security_history_origins o WHERE o.character_id=s.character_id AND o.complete=1)
-                     FROM character_security s WHERE s.character_id=?1",
-                )?
-                .query_row([character], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?
-                .ok_or(Error::NotFound)?;
-            let new = loss.leaves(old);
-            if new != old {
-                let entry = SecurityEntry { occurred, event_type: loss.event_type, modification: loss.modification, old, new, ints, message: "" };
-                write_rating(&tx, character, &entry, journal)?;
-            }
-            tx.commit()?;
-            Ok(new)
-        })
+/// Apply a loss inside the same commit as its delivery receipt.
+pub(super) fn apply_loss(tx: &Transaction<'_>, loss: &SecurityLoss) -> Result<f64> {
+    let (character, occurred) = (id(loss.character_id)?, id(loss.occurred)?);
+    if loss.faction.is_some() {
+        return lose_standing(tx, loss);
     }
+    let ints = loss.check()?;
+    let (old, journal): (f64, bool) = tx
+        .prepare_cached(
+            "SELECT s.rating, EXISTS(SELECT 1 FROM security_history_origins o WHERE o.character_id=s.character_id AND o.complete=1)
+             FROM character_security s WHERE s.character_id=?1",
+        )?
+        .query_row([character], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    let new = loss.leaves(old);
+    if new != old {
+        let entry = SecurityEntry { occurred, event_type: loss.event_type, modification: loss.modification, old, new, ints, message: "" };
+        write_rating(tx, character, &entry, journal)?;
+    }
+    Ok(new)
+}
+
+impl Storage {
     /// Exclusive reviewed startup only. Attests that this world never enabled
     /// membership transfer or security mutation before these journals existed.
     pub fn initialize_reviewed_docked_character_histories(
@@ -383,6 +377,15 @@ impl Storage {
 mod tests {
     use super::*;
     use crate::characters::tests::{command, fixture};
+    use crate::space_events::{EventResult, SpaceEvent};
+
+    fn deliver(db: &Storage, sequence: u128, loss: SecurityLoss) -> Result<f64> {
+        match db.record_space_event(sequence.to_le_bytes(), SpaceEvent::Standing(loss).into())? {
+            EventResult::Standing(rating) => Ok(rating),
+            other => panic!("unexpected receipt: {other:?}"),
+        }
+    }
+
     #[test]
     #[ignore = "release timing: cargo test --release -p crucysian-storage security_loss_timing -- --ignored --nocapture"]
     fn security_loss_timing() -> Result<()> {
@@ -391,9 +394,9 @@ mod tests {
         let character_id = db.create_character_transaction(command(1, "Crime Pilot", 94))?.character_id;
         let loss = SecurityLoss { character_id, faction: None, occurred: 300, event_type: 76, modification: -0.005, victim: 1000125, solar_system_id: 30000142, type_id: 3885 };
         let mut times = Vec::new();
-        for _ in 0..200 {
+        for seq in 0..200 {
             let start = std::time::Instant::now();
-            db.lose_security(loss)?;
+            deliver(&db, seq, loss)?;
             times.push(start.elapsed().as_secs_f64() * 1e3);
         }
         times.sort_unstable_by(f64::total_cmp);
@@ -415,14 +418,16 @@ mod tests {
             solar_system_id: 30000142,
             type_id: 3885,
         };
-        let first = db.lose_security(loss)?;
+        let first = deliver(&db, 1, loss)?;
         assert!((first + 0.05).abs() < 1e-12);
+        assert_eq!(deliver(&db, 1, loss)?, first);
+        assert!(matches!(deliver(&db, 1, SecurityLoss { victim: 42, ..loss }), Err(Error::Conflict(_))));
         // The same crime costs less the lower the rating is, and never passes -10.
-        let second = db.lose_security(loss)?;
+        let second = deliver(&db, 2, loss)?;
         assert!((second + 0.09975).abs() < 1e-12);
-        assert_eq!(db.lose_security(SecurityLoss { modification: -1.0, ..loss })?, -10.0);
-        assert_eq!(db.lose_security(loss)?, -10.0);
-        assert!(db.lose_security(SecurityLoss { modification: 0.1, ..loss }).is_err());
+        assert_eq!(deliver(&db, 3, SecurityLoss { modification: -1.0, ..loss })?, -10.0);
+        assert_eq!(deliver(&db, 4, loss)?, -10.0);
+        assert!(deliver(&db, 5, SecurityLoss { modification: 0.1, ..loss }).is_err());
         let profile = db.character_state_snapshot(1, character)?;
         let log = db.security_history_snapshot(1, character, profile.context_revision, Some(1000125), 1, None, None, None)?.events;
         assert_eq!(log.len(), 3);
@@ -432,7 +437,9 @@ mod tests {
         db.call(|conn| Ok(conn.execute_batch("CREATE TABLE IF NOT EXISTS static_cache_800006(typeID INTEGER,attributeID INTEGER,value REAL)")?))?;
         // A faction's standing falls the same way, from neutral, and counts as its grudge.
         let grudge = SecurityLoss { faction: Some(500_001), modification: -0.25, ..loss };
-        assert_eq!((db.lose_security(grudge)?, db.lose_security(grudge)?), (-2.5, -4.375));
+        assert_eq!(deliver(&db, 5, grudge)?, -2.5);
+        assert_eq!(deliver(&db, 5, grudge)?, -2.5);
+        assert_eq!(deliver(&db, 6, grudge)?, -4.375);
         let law = db.read_law(character, 400)?;
         assert_eq!((law.standings.toward(500_001), law.standings.toward(500_002)), (-4.375, 0.0));
         let softened = crate::standings::EmpireStandings { diplomacy: 5, ..law.standings };

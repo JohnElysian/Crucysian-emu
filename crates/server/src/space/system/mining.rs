@@ -140,6 +140,9 @@ impl SystemTask {
             }
             return;
         };
+        if let Some(cargo) = &outcome.result.cargo {
+            self.performance.mined(cargo.item.quantity.saturating_sub(outcome.result.previous_quantity));
+        }
         if let Some(event) = outcome.inventory.as_ref()
             && self.ships.get(&job.request.ship).is_some_and(|info| info.context_revision == job.request.context)
         {

@@ -22,7 +22,11 @@
 //! range are 32-bit floats.
 use crate::bubbles::{Bubbles, Transition};
 use crate::partition::{Partition, Spot, Walk};
-use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
+use crate::GridMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+mod prediction;
+pub use prediction::ShipPrediction;
 
 /// Default ballpark friction constant (`Ballpark::mFriction`).
 pub const FRICTION: f64 = 1_000_000.0;
@@ -177,14 +181,11 @@ const COLLISION_CLEARANCE: f64 = 1.0;
 /// A ball this many times lighter than the one it overlaps takes the whole escape
 /// (`m2/m1 > 25`, 0x1001e71f).
 const LIGHT_PARTY_RATIO: f64 = 25.0;
-/// Overlapping free balls still moving apart faster than this (squared m/s) keep the
-/// response of their recursion (0x1001e7b2).
-const SEPARATING_SPEED_SQ: f64 = 0.0001;
+/// Speed along the line of centres above which overlapping balls are separating
+/// (the square root of the 0.0001 threshold at 0x1001e7b2, in m/s).
+const SEPARATING_SPEED: f64 = 0.01;
 /// `Potential` re-runs an overlap at most this deep (0x1001e5b8).
 const MAX_COLLISION_DEPTH: u8 = 2;
-/// A ball re-enters the partition after an evolution only if it moved more than this
-/// (squared metres, `Ballpark::Evolve`, Ballpark.cpp:448-454).
-const REINSERT_MOVE_SQ: f64 = 0.1;
 
 impl Ball {
     /// A ball that moves (a ship). Starts stopped at `position` with `velocity`.
@@ -275,11 +276,18 @@ pub enum DestinyError {
 
 /// One solar system's balls and its tick counter (`currentTime`).
 pub struct Ballpark {
+    // Only ShipPrediction can turn this off. It has one ship, no
+    // observers and at most one non-solid reference point.
+    spatial: bool,
     tick: i32,
     friction: f64,
     dt: f64,
     capacity: usize,
-    balls: BTreeMap<i64, Ball>,
+    // Lookup only. Hash bucket order must never enter a movement pass.
+    balls: GridMap<i64, Ball>,
+    /// Ascending id order, restricted to bodies that evolve.
+    /// Fixed scenery remains in the collision and bubble indices.
+    mobile: BTreeSet<i64>,
     /// Movement followers by target, in ball order. Removing a target only
     /// needs to visit these balls.
     followers: BTreeMap<i64, BTreeSet<i64>>,
@@ -288,29 +296,38 @@ pub struct Ballpark {
     partition: Partition,
     /// Missile flights that ended in the evolutions since the last take.
     missile_ends: Vec<MissileEnd>,
+    /// Owned by this park, even when its task migrates between workers.
+    scratch: Option<Box<FrameBuffers>>,
 }
 
 impl Ballpark {
     pub fn new(tick: i32, capacity: usize) -> Self {
         Self {
+            spatial: true,
             tick,
             friction: FRICTION,
             dt: TICK_SECONDS,
             capacity,
-            balls: BTreeMap::new(),
+            balls: GridMap::default(),
+            mobile: BTreeSet::new(),
             followers: BTreeMap::new(),
             bubbles: Bubbles::new(),
             partition: Partition::new(),
             missile_ends: Vec::new(),
+            scratch: None,
         }
     }
     /// `InsertBallInBoxes`: the ball's bubble and its partition boxes.
     fn place(&mut self, id: i64) {
+        if !self.spatial { return; }
         if let Some(ball) = self.balls.get(&id) {
-            let global = ball.flags & FLAG_GLOBAL != 0;
-            self.bubbles.insert(id, ball.position, f64::from(ball.radius), global);
-            self.partition.insert(id, ball.position, length(ball.velocity), ball.radius, self.dt);
+            Self::index(&mut self.bubbles, &mut self.partition, ball, self.dt);
         }
+    }
+    fn index(bubbles: &mut Bubbles, partition: &mut Partition, ball: &Ball, dt: f64) {
+        let global = ball.flags & FLAG_GLOBAL != 0;
+        bubbles.insert(ball.id, ball.position, f64::from(ball.radius), global);
+        partition.insert(ball.id, ball.position, length(ball.velocity), ball.radius, dt);
     }
     /// The bubble a ball is in.
     pub fn bubble_of(&self, id: i64) -> Option<u64> {
@@ -341,7 +358,9 @@ impl Ballpark {
         self.balls.get(&id)
     }
     pub fn balls(&self) -> impl Iterator<Item = &Ball> {
-        self.balls.values()
+        let mut bodies: Vec<_> = self.balls.values().collect();
+        bodies.sort_unstable_by_key(|b| b.id);
+        bodies.into_iter()
     }
     pub fn add(&mut self, mut ball: Ball) -> Result<(), DestinyError> {
         if self.balls.contains_key(&ball.id) {
@@ -356,39 +375,45 @@ impl Ballpark {
         ball.update_time_factor(self.friction, self.dt);
         let id = ball.id;
         Self::update_follow_target(&mut self.followers, id, None, ball.mode.target());
+        if ball.is_free() {
+            self.mobile.insert(id);
+        }
         self.balls.insert(id, ball);
         self.place(id);
         Ok(())
     }
-    /// Remove a ball; anything following or orbiting it stops (`Stop` in the source),
-    /// and a missile homing on it flies on along its velocity, no longer solid, until
-    /// it times out (Ballpark.cpp:3700-3712).
+    /// Remove a ball and release any remaining followers in the same tick.
     pub fn remove(&mut self, id: i64) -> Option<Ball> {
         let ball = self.balls.remove(&id)?;
+        self.mobile.remove(&id);
         self.bubbles.remove(id);
         self.partition.remove(id);
         Self::update_follow_target(&mut self.followers, id, ball.mode.target(), None);
         self.stop_followers(id);
         Some(ball)
     }
-    /// `StopAllFollowers`: what follows or orbits the ball stops, and what homes on it
-    /// flies straight on.
+    /// `StopAllFollowers` (360229 0x10022ef1–0x10022f40, Ballpark.cpp:3700–3714).
+    /// An interactive ship losing its orbit target flies on along its velocity.
+    /// A normal follow or a noninteractive orbiter stops.
     fn stop_followers(&mut self, id: i64) {
         for follower in self.followers.remove(&id).into_iter().flatten() {
             let other = self.balls.get_mut(&follower).expect("indexed follower");
             debug_assert_eq!(other.mode.target(), Some(id));
-            match other.mode {
-                // Their target bucket has already been removed.
-                Mode::Follow { .. } | Mode::Orbit { .. } => other.mode = Mode::Stop,
+            let fly_on = match other.mode {
+                Mode::Follow { .. } => false,
+                Mode::Orbit { .. } => other.flags & FLAG_INTERACTIVE != 0,
                 Mode::Missile { .. } => {
                     other.flags &= !FLAG_MASSIVE;
-                    let velocity = other.velocity;
-                    if self.goto_direction(follower, velocity).is_err() {
-                        // A refused direction change leaves the old target in its mode.
-                        self.followers.entry(id).or_default().insert(follower);
-                    }
+                    true
                 }
                 _ => unreachable!("indexed mode has a target"),
+            };
+            // The old target bucket has already been removed. Clear the link
+            // before changing course, including when the direction is invalid.
+            other.mode = Mode::Stop;
+            if fly_on {
+                let velocity = other.velocity;
+                let _ = self.goto_direction(follower, velocity);
             }
         }
     }
@@ -418,6 +443,7 @@ impl Ballpark {
         let ball = self.balls.get_mut(&id).ok_or(DestinyError::Missing)?;
         (ball.mass, ball.agility, ball.max_velocity) = (mass, agility, max_velocity);
         ball.flags |= FLAG_FREE;
+        self.mobile.insert(id);
         ball.mode = Mode::Stop;
         ball.update_time_factor(friction, dt);
         self.place(id);
@@ -428,6 +454,7 @@ impl Ballpark {
         let ball = Self::free_mut(&mut self.balls, id)?;
         Self::set_mode(&mut self.followers, ball, Mode::Rigid);
         ball.flags &= !FLAG_FREE;
+        self.mobile.remove(&id);
         ball.velocity = [0.0; 3];
         self.place(id);
         Ok(())
@@ -468,7 +495,7 @@ impl Ballpark {
     pub fn take_missile_ends(&mut self) -> Vec<MissileEnd> {
         std::mem::take(&mut self.missile_ends)
     }
-    fn free_mut(balls: &mut BTreeMap<i64, Ball>, id: i64) -> Result<&mut Ball, DestinyError> {
+    fn free_mut(balls: &mut GridMap<i64, Ball>, id: i64) -> Result<&mut Ball, DestinyError> {
         let ball = balls.get_mut(&id).ok_or(DestinyError::Missing)?;
         if !ball.is_free() {
             return Err(DestinyError::Fixed);
@@ -664,6 +691,15 @@ impl Ballpark {
         Ok(())
     }
 
+    /// Update an existing pilot's affiliation without recreating the ball or
+    /// changing its motion, bubble or pending orders.
+    pub fn set_affiliation(&mut self, id: i64, corporation: i32, alliance: i32) -> Result<(), DestinyError> {
+        let ball = Self::free_mut(&mut self.balls, id)?;
+        ball.corporation = corporation;
+        ball.alliance = alliance;
+        Ok(())
+    }
+
     /// `GotoThrust`: full thrust toward `target`, eased within one tick's reach.
     fn goto_thrust(&self, ball: &Ball, target: Vector) -> Vector {
         self.thrust(ball, target, false)
@@ -777,6 +813,11 @@ impl Ballpark {
     /// in x87 extended precision; here they are doubles (sub-metre differences).
     fn warp_distance(ball: &Ball, factor: i64, t: f64) -> (Vector, Vector, bool) {
         let d_total = ball.warp_distance;
+        // Alignment can take us exactly to the requested standoff. There is no
+        // travel phase in this case and the logarithmic profile requires S > 0.
+        if d_total == 0.0 {
+            return (ball.goal, [0.0; 3], true);
+        }
         let full = factor as f64 * 0.1 * AU;
         let s = if full < 1.5 * d_total { full } else { 1.5 * d_total };
         let l = (s / 3.0).ln();
@@ -829,17 +870,22 @@ impl Ballpark {
     /// behaviour is computed from the current state first, then the collisions it
     /// meets, then every ball is integrated (`Ballpark::Evolve`, Ballpark.cpp:318-392).
     pub fn evolve(&mut self) -> i32 {
-        let ids: Vec<i64> = self
-            .balls
-            .values()
-            .filter(|b| b.is_free())
-            .map(|b| b.id)
-            .collect();
-        let mut accelerations = Vec::with_capacity(ids.len());
-        // Each homing missile with its target and owner, and both positions now.
-        let mut homing = Vec::new();
-        for &id in &ids {
+        if self.mobile.is_empty() {
+            self.tick = self.tick.wrapping_add(1);
+            return self.tick;
+        }
+        let mut buffers = self.scratch.take().unwrap_or_default();
+        let FrameBuffers { accelerations, homing, next, pass } = buffers.as_mut();
+        accelerations.clear();
+        accelerations.reserve(self.mobile.len());
+        homing.clear();
+        next.clear();
+        next.reserve(self.mobile.len());
+        for &id in &self.mobile {
             let ball = &self.balls[&id];
+            let real_warp = matches!(ball.mode, Mode::Warp { .. })
+                && ball.effect_stamp == NOT_WARPING
+                && Self::aligned_for_warp(ball);
             let (a, goal, velocity) = match ball.mode {
                 Mode::Goto => (self.goto_thrust(ball, ball.goal), ball.goal, ball.velocity),
                 Mode::Follow { target, range } => match self.follow_goal(ball, target, range) {
@@ -858,7 +904,7 @@ impl Ballpark {
                 // In warp: no thrust; aligned: the warp proper starts this tick
                 // (RealWarp, below); otherwise thrust toward the goal to align.
                 Mode::Warp { .. } if ball.effect_stamp != NOT_WARPING => ([0.0; 3], ball.goal, ball.velocity),
-                Mode::Warp { .. } if Self::aligned_for_warp(ball) => ([0.0; 3], ball.goal, ball.velocity),
+                Mode::Warp { .. } if real_warp => ([0.0; 3], ball.goal, ball.velocity),
                 Mode::Warp { .. } => (self.goto_thrust(ball, ball.goal), ball.goal, ball.velocity),
                 Mode::Rigid => ([0.0; 3], ball.goal, ball.velocity),
                 Mode::Missile { target, range, owner } => {
@@ -869,15 +915,12 @@ impl Ballpark {
                     (a, goal, ball.velocity)
                 }
             };
-            let real_warp = matches!(ball.mode, Mode::Warp { .. })
-                && ball.effect_stamp == NOT_WARPING
-                && Self::aligned_for_warp(ball);
             accelerations.push(Behaviour { id, thrust: a, goal, velocity, real_warp });
         }
         let tick = self.tick;
         // The behaviour writes its goal, velocity and warp start in place before any
         // collision is weighed (`EvolveBehaviorForBall`, Ballpark.cpp:541-584).
-        for behaviour in &accelerations {
+        for behaviour in accelerations.iter() {
             let ball = self.balls.get_mut(&behaviour.id).expect("listed ball");
             ball.goal = behaviour.goal;
             ball.velocity = behaviour.velocity;
@@ -897,12 +940,11 @@ impl Ballpark {
         // ball dropping out of warp is solid at its warp exit at once (`WarpDistance`
         // sets `isMassive` and the drop writes `mNewPos` and `mNewVel`), so the balls
         // after it meet it there this same tick.
-        let mut pass = Pass::new(accelerations.len());
-        let mut next = Vec::with_capacity(accelerations.len());
+        pass.begin(accelerations.len());
         for (slot, behaviour) in accelerations.iter().enumerate() {
             let id = behaviour.id;
-            let a = add(behaviour.thrust, self.gradient(slot, &accelerations, &mut pass));
             let ball = &self.balls[&id];
+            let a = add(behaviour.thrust, self.gradient(slot, ball, accelerations, pass));
             let inertia = ball.mass * f64::from(ball.agility);
             let time_factor = ball.time_factor;
             let (p, v) = match ball.mode {
@@ -910,14 +952,19 @@ impl Ballpark {
                     let t = f64::from(tick.wrapping_sub(ball.effect_stamp)) * self.dt;
                     let (wp, wv, dropped) = Self::warp_distance(ball, factor, t);
                     if dropped {
-                        // Out of warp: solid again and stopped at its exit, then one
-                        // ordinary step on.
+                        // Later balls in this pass query the exit, even when the
+                        // ordinary step below moves less than one box width.
                         let ball = self.balls.get_mut(&id).expect("listed ball");
                         ball.mode = Mode::Stop;
                         ball.effect_stamp = 0;
-                        ball.flags |= FLAG_MASSIVE;
+                        if ball.cloaked == 0 {
+                            ball.flags |= FLAG_MASSIVE;
+                        }
                         ball.position = wp;
                         ball.velocity = wv;
+                        if self.spatial {
+                            Self::index(&mut self.bubbles, &mut self.partition, ball, self.dt);
+                        }
                         pass.forget(slot);
                         self.integrate(wp, wv, a, inertia, time_factor)
                     } else {
@@ -928,18 +975,26 @@ impl Ballpark {
             };
             next.push((id, p, v));
         }
-        for (id, p, v) in next {
+        for &(id, p, v) in next.iter() {
             let ball = self.balls.get_mut(&id).expect("listed ball");
-            let moved = length_sq(sub(p, ball.position)) >= REINSERT_MOVE_SQ;
+            // Even the last few centimetres of a coast can cross a box face.
+            // Both indexes skip unchanged box configurations themselves.
+            let moved = p != ball.position;
             ball.position = p;
             ball.velocity = v;
-            if moved {
-                self.place(id);
+            if moved && self.spatial {
+                Self::index(&mut self.bubbles, &mut self.partition, ball, self.dt);
             }
         }
-        for (missile, target, owner, missile_was, target_was) in homing {
+        for &(missile, target, owner, missile_was, target_was) in homing.iter() {
             self.end_missile(missile, target, owner, missile_was, target_was);
         }
+        // Never pin a rare dense grid's quadratic high-water mark in an
+        // otherwise small system. No collision candidates survive a frame.
+        if pass.candidates.capacity() > 4096 {
+            pass.candidates = Vec::new();
+        }
+        self.scratch = Some(buffers);
         self.tick = self.tick.wrapping_add(1);
         self.tick
     }
@@ -1068,38 +1123,55 @@ impl Swept {
     }
 }
 
+#[derive(Default)]
+struct FrameBuffers {
+    accelerations: Vec<Behaviour>,
+    /// Each homing missile with its target and owner, and both positions now.
+    homing: Vec<(i64, i64, i64, Vector, Vector)>,
+    next: Vec<(i64, Vector, Vector)>,
+    pass: Pass,
+}
+
 /// What the collision pass works out once a tick: each ball's swept body (a free
 /// ball's from its behaviour's thrust, a fixed ball's with none) and, for each spot
 /// in the partition and bubble, the solid balls met there.
+#[derive(Default)]
 struct Pass {
     free: Vec<Option<Swept>>,
-    met: HashMap<(Option<u64>, Spot), Vec<Swept>>,
+    met: GridMap<(Option<u64>, Spot), std::ops::Range<usize>>,
+    candidates: Vec<Swept>,
     walk: Walk,
     near: Vec<i64>,
 }
 
 impl Pass {
-    fn new(free: usize) -> Self {
-        Self { free: vec![None; free], met: HashMap::new(), walk: Walk::default(), near: Vec::new() }
+    fn begin(&mut self, count: usize) {
+        self.free.clear();
+        self.free.resize(count, None);
+        self.met.clear();
+        self.candidates.clear();
     }
-    fn swept(&mut self, park: &Ballpark, behaviours: &[Behaviour], id: i64) -> Swept {
-        let ball = &park.balls[&id];
-        match behaviours.binary_search_by_key(&id, |b| b.id) {
-            Ok(slot) => *self.free[slot].get_or_insert_with(|| Swept::of(park, ball, behaviours[slot].thrust)),
-            Err(_) => Swept::of(park, ball, [0.0; 3]),
-        }
+    fn mobile(&mut self, park: &Ballpark, ball: &Ball, slot: usize, thrust: Vector) -> Swept {
+        *self.free[slot].get_or_insert_with(|| Swept::of(park, ball, thrust))
     }
     /// The balls a ball meets, itself among them, in the order it weighs them
     /// (`GetNearbyBalls` with `collisionCase1`, 0x100331b0-0x10033305): near it in the
     /// partition, solid, visible, not missiles, and in its bubble unless global. The
     /// same for every ball at its spot in its bubble.
-    fn met(&mut self, park: &Ballpark, behaviours: &[Behaviour], id: i64) -> &[Swept] {
-        let Some(spot) = park.partition.spot(id) else { return &[] };
+    fn met(&mut self, park: &Ballpark, behaviours: &[Behaviour], id: i64) -> std::ops::Range<usize> {
+        let Some(spot) = park.partition.spot(id) else { return 0..0 };
         let bubble = park.bubbles.bubble_of(id);
         let at = (bubble, spot);
-        if !self.met.contains_key(&at) {
+        if let Some(range) = self.met.get(&at) {
+            range.clone()
+        } else {
             park.partition.near(id, &mut self.walk, &mut self.near);
-            let mut met = Vec::new();
+            // Nothing else in this walk can use a cached candidate list.
+            // Skip the collision prediction but still integrate the ball.
+            if self.near.as_slice() == [id] {
+                return 0..0;
+            }
+            let start = self.candidates.len();
             for i in 0..self.near.len() {
                 let id = self.near[i];
                 let other = &park.balls[&id];
@@ -1108,18 +1180,29 @@ impl Pass {
                     && !matches!(other.mode, Mode::Missile { .. })
                     && (other.flags & FLAG_GLOBAL != 0 || park.bubbles.bubble_of(id) == bubble)
                 {
-                    met.push(self.swept(park, behaviours, id));
+                    // A fixed body never has a behaviour. Reuse the ball
+                    // we just checked, preserving the partition walk order.
+                    let swept = if other.is_free() {
+                        let slot = behaviours.binary_search_by_key(&id, |b| b.id)
+                            .expect("every free ball has a behaviour");
+                        self.mobile(park, other, slot, behaviours[slot].thrust)
+                    } else {
+                        Swept::of(park, other, [0.0; 3])
+                    };
+                    self.candidates.push(swept);
                 }
             }
-            self.met.insert(at, met);
+            let range = start..self.candidates.len();
+            self.met.insert(at, range.clone());
+            range
         }
-        &self.met[&at]
     }
     /// The ball in `slot` changed during the pass (it dropped out of warp): forget
     /// everything worked out from it.
     fn forget(&mut self, slot: usize) {
         self.free[slot] = None;
         self.met.clear();
+        self.candidates.clear();
     }
 }
 
@@ -1150,15 +1233,21 @@ impl Ballpark {
     /// counts: `Potential` keeps the first of two equal contacts, and a ball overlapping
     /// a far heavier free one rescales whatever push it already held. A pair too far
     /// apart to touch this tick is passed over, as `Potential` would find no contact.
-    fn gradient(&self, slot: usize, behaviours: &[Behaviour], pass: &mut Pass) -> Vector {
-        let id = behaviours[slot].id;
-        let ball = &self.balls[&id];
+    fn gradient(&self, slot: usize, ball: &Ball, behaviours: &[Behaviour], pass: &mut Pass) -> Vector {
+        if !self.spatial || self.balls.len() == 1 {
+            return [0.0; 3];
+        }
+        let id = ball.id;
         if ball.flags & FLAG_MASSIVE == 0 || matches!(ball.mode, Mode::Missile { .. }) {
             return [0.0; 3];
         }
-        let me = pass.swept(self, behaviours, id);
+        let range = pass.met(self, behaviours, id);
+        if range.is_empty() || (range.len() == 1 && pass.candidates[range.start].body.id == id) {
+            return [0.0; 3];
+        }
+        let me = pass.mobile(self, ball, slot, behaviours[slot].thrust);
         let mut contact = Contact { push: [0.0; 3], at: -1.0 };
-        for other in pass.met(self, behaviours, id) {
+        for other in &pass.candidates[range] {
             if other.body.id != id && me.may_touch(other) {
                 self.potential(&me.body, &other.body, 0, &mut contact);
             }
@@ -1233,6 +1322,7 @@ impl Ballpark {
             let dist = reach - p0q0_2.sqrt() + COLLISION_CLEARANCE;
             let d1 = m2 / (m1 + m2) * dist;
             let d2 = m1 / (m1 + m2) * dist;
+            let escape = -d1 / (dt * (1.0 / (m1 + dt * self.friction)) * m1);
             if me.free && other.free && depth < MAX_COLLISION_DEPTH {
                 let clear_me = me.at(self, sub(me.position, scale(normal, d1)));
                 let clear_other = other.at(self, add(other.position, scale(normal, d2)));
@@ -1240,13 +1330,18 @@ impl Ballpark {
                 if m2 / m1 > LIGHT_PARTY_RATIO {
                     contact.push = scale(normalize(contact.push), dist);
                 }
-                if length_sq(sub(me.velocity, other.velocity)) > SEPARATING_SPEED_SQ {
+                let separating = dot(sub(other.velocity, me.velocity), normal);
+                if separating > SEPARATING_SPEED {
                     return;
                 }
+                // Slow closing pairs may never cross the artificial clearance
+                // during the recursive sweep. Push in the pair's moving frame,
+                // preserving the shared forward motion and all lateral velocity.
+                scale(normal, (escape + separating * (m2 / (m1 + m2))) / dt)
+            } else {
+                let along = dot(me.thrust, normal);
+                sub(divide(sub(scale(normal, escape), me.velocity), dt), scale(normal, along))
             }
-            let along = dot(me.thrust, normal);
-            let escape = -d1 / (dt * (1.0 / (m1 + dt * self.friction)) * m1);
-            sub(divide(sub(scale(normal, escape), me.velocity), dt), scale(normal, along))
         };
         if s >= contact.at {
             let push = scale(a1, COLLISION_DAMPING);
@@ -1276,21 +1371,164 @@ pub fn missile_contact(before: Vector, after: Vector, reach: f64) -> Option<f64>
     if a == 0.0 || b >= 0.0 {
         return None;
     }
+    // When still approaching at the end, that endpoint is the segment's
+    // closest point. Test it directly rather than rounding an exact hit past 1.
+    let end = length_sq(after) - reach * reach;
+    if dot(after, d) <= 0.0 && end >= 0.0 {
+        return (end == 0.0).then_some(1.0);
+    }
     let disc = b * b - 4.0 * a * c;
     if disc < 0.0 {
-        return None;
+        return (end <= 0.0).then_some(1.0);
     }
-    let s = (-b - disc.sqrt()) / (2.0 * a);
-    (s <= 1.0).then_some(s.max(0.0))
+    // Equivalent first root without subtracting nearly equal magnitudes.
+    let s = 2.0 * c / (-b + disc.sqrt());
+    (s <= 1.0 || end <= 0.0).then_some(s.min(1.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn mobile_bodies_follow_the_full_ball_order_through_refits_and_removals() {
+        let mut park = Ballpark::new(i32::MAX, 100);
+        let check = |park: &Ballpark| {
+            let all: Vec<_> = park.balls().filter(|b| b.is_free()).map(|b| b.id).collect();
+            assert_eq!(park.mobile.iter().copied().collect::<Vec<_>>(), all);
+        };
+        for id in [30, 9, 12, -20, 19] {
+            park.add(Ball::rigid(id, 10.0, [id as f64 * 100.0, 0., 0.], FLAG_MASSIVE)).unwrap();
+        }
+        assert_eq!(park.balls().map(|b| b.id).collect::<Vec<_>>(), [-20, 9, 12, 19, 30]);
+        check(&park);
+        assert_eq!(park.evolve(), i32::MIN);
+        for id in [9, 30, -20] {
+            park.set_free(id, 1_000_000., 1., 100.).unwrap();
+            check(&park);
+        }
+        park.set_rigid(30).unwrap();
+        check(&park);
+        let ball = park.remove(9).unwrap();
+        check(&park);
+        park.add(ball).unwrap();
+        check(&park);
+        park.evolve();
+        check(&park);
+    }
+
     fn ship(position: Vector) -> Ball {
         // A frigate-like hull: 1,200,000 kg, agility 3.2, 330 m/s, 40 m.
         Ball::free(1, 40.0, 1_200_000.0, 330.0, 3.2, position, [0.0; 3], FLAG_MASSIVE | FLAG_INTERACTIVE)
+    }
+
+    #[test]
+    fn a_warp_already_at_its_standoff_ends_without_entering_the_travel_curve() {
+        for distance in [99_999.0, 100_000.0, 100_001.0] {
+            let mut park = Ballpark::new(101, 1);
+            let mut hull = ship([0.0; 3]);
+            hull.velocity = [330.0, 0.0, 0.0];
+            park.add(hull).unwrap();
+            park.set_speed_fraction(1, 1.0).unwrap();
+            park.warp_to(1, [distance, 0.0, 0.0], 100_000.0, 30).unwrap();
+            park.evolve();
+            let ball = park.ball(1).unwrap();
+            assert!(finite(ball.position) && finite(ball.velocity));
+            if distance == 100_000.0 {
+                assert_eq!(ball.position, [0.0; 3]);
+                assert_eq!(ball.mode, Mode::Stop);
+            }
+            park.stop(1).unwrap();
+        }
+    }
+
+    #[test]
+    fn later_balls_meet_the_ship_at_its_warp_exit_only_when_visible() {
+        // The ordinary exit straddles a partition face. The preceding position
+        // misses the neighbour even though it overlaps the actual exit.
+        let origin = 1_536_000_000_880.0;
+        for cloaked in [false, true] {
+            let mut park = Ballpark::new(100, 3);
+            park.add(ship([origin, 7_000.0, 7_000.0])).unwrap();
+            if cloaked { park.cloak(1).unwrap(); }
+            park.set_speed_fraction(1, 1.0).unwrap();
+            park.warp_to(1, [origin + AU, 7_000.0, 7_000.0], 0.0, 30).unwrap();
+            let mut exit = None;
+            for _ in 0..90 {
+                let ball = park.ball(1).unwrap();
+                if park.in_warp(1) {
+                    let t = f64::from(park.tick() - ball.effect_stamp);
+                    let (point, _, dropped) = Ballpark::warp_distance(ball, 30, t);
+                    if dropped {
+                        exit = Some(point);
+                        break;
+                    }
+                }
+                park.evolve();
+            }
+            let mut other = ship(add(exit.expect("warp ended"), [60.0, 0.0, 0.0]));
+            other.id = 2;
+            park.add(other).unwrap();
+            park.evolve();
+            let ball = park.ball(1).unwrap();
+            assert_eq!(ball.mode, Mode::Stop);
+            assert_eq!(ball.flags & FLAG_MASSIVE != 0, !cloaked);
+            assert_eq!(park.ball(2).unwrap().velocity[0] > 100.0, !cloaked);
+            if cloaked {
+                park.uncloak(1).unwrap();
+                assert_ne!(park.ball(1).unwrap().flags & FLAG_MASSIVE, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_fraction_of_a_metre_of_coasting_can_change_bubbles() {
+        let width = crate::bubbles::TOP_BOX_WIDTH;
+        let face = 1_536_000_000_000.0 + width;
+        for (speed, distance) in [(0.25, 0.5), (330.0, 1_266.7)] {
+            let mut park = Ballpark::new(100, 3);
+            let neighbour = Ball { id: 2, ..ship([face + 500.0, 500.0, 500.0]) };
+            let outside = Ball { id: 3, ..ship([face - width - 1_000.0, 500.0, 500.0]) };
+            park.add(neighbour).unwrap();
+            park.add(outside).unwrap();
+            let mut coast = ship([face - distance, 500.0, 500.0]);
+            coast.velocity = [speed, 0.0, 0.0];
+            park.add(coast).unwrap();
+            let (from, to) = (park.bubble_of(3), park.bubble_of(2));
+            assert_ne!(from, to);
+            assert_eq!(park.bubble_of(1), from);
+            park.take_bubble_transitions();
+            for _ in 0..90 { park.evolve(); }
+            assert!(park.ball(1).unwrap().position[0] > face);
+            assert_eq!(park.bubble_of(1), to);
+            assert_eq!(park.take_bubble_transitions(), [Transition { ball: 1, from, to }]);
+        }
+    }
+
+    #[test]
+    fn a_slow_overtake_cannot_pass_through_another_ship() {
+        let origin = 1_536_000_000_000.0;
+        for speed in [329.25, 329.5, 329.67, 329.75] {
+            let mut park = Ballpark::new(100, 2);
+            let mut rear = ship([origin, 120.0, 120.0]);
+            rear.velocity = [330.0, 0.0, 0.0];
+            let mut front = ship([origin + 90.0, 120.0, 120.0]);
+            front.id = 2;
+            front.max_velocity = speed;
+            front.velocity = [f64::from(speed), 0.0, 0.0];
+            for ball in [rear, front] {
+                let id = ball.id;
+                park.add(ball).unwrap();
+                park.goto_direction(id, [1.0, 0.0, 0.0]).unwrap();
+            }
+            for _ in 0..500 {
+                park.evolve();
+                let (rear, front) = (park.ball(1).unwrap(), park.ball(2).unwrap());
+                let gap = front.position[0] - rear.position[0];
+                assert!(gap > 79.0, "centre separation {gap} at {speed} m/s");
+                assert!(rear.velocity[0] > 320.0 && front.velocity[0] > 320.0);
+            }
+        }
     }
 
     #[test]
@@ -1439,13 +1677,30 @@ mod tests {
         assert_eq!(park.follow(1, 1, 10.0), Err(DestinyError::Invalid));
         assert_eq!(park.goto_direction(2, [1.0, 0.0, 0.0]), Err(DestinyError::Fixed));
         park.remove(2);
-        assert_eq!(park.ball(1).unwrap().mode, Mode::Stop);
+        assert_eq!(park.ball(1).unwrap().mode, Mode::Goto);
     }
 
     /// A Scourge Cruise Missile's ball (type 203: radius 300 m, mass 1,250 kg,
     /// agility 1,000, maxVelocity 3,750 m/s).
     fn missile(id: i64) -> Ball {
         Ball::free(id, 300.0, 1_250.0, 3_750.0, 1_000.0, [0.0; 3], [0.0; 3], 0)
+    }
+
+    #[test]
+    fn first_contact_exactly_at_the_end_of_a_tick_counts_this_tick() {
+        let origin = 1_536_000_000_000.0;
+        let offset = 1_509.417_724_609_375;
+        let mut park = Ballpark::new(100, 3);
+        park.add(ship([origin, 0.0, 0.0])).unwrap();
+        park.add(Ball { id: 2, ..ship([origin + offset, 0.0, 0.0]) }).unwrap();
+        park.launch_missile(missile(3), 2, 1, true).unwrap();
+        park.evolve();
+        assert_eq!(distance(&park, 2, 3), 340.0);
+        assert!(matches!(&park.take_missile_ends()[..], [MissileEnd::Hit { fraction: 1.0, .. }]));
+        let before = [offset, 0.0, 0.0];
+        assert_eq!(missile_contact(before, [340.0_f64.next_up(), 0.0, 0.0], 340.0), None);
+        // Ending on the far surface still reports the earlier entry point.
+        assert_eq!(missile_contact([300.0, 0.0, 0.0], [-100.0, 0.0, 0.0], 100.0), Some(0.5));
     }
 
     fn distance(park: &Ballpark, a: i64, b: i64) -> f64 {
@@ -1622,7 +1877,71 @@ mod tests {
         park.remove(5).unwrap();
         assert_eq!(park.ball(6).unwrap().mode, Mode::Stop);
         park.remove(2).unwrap();
+        assert_eq!(park.ball(3).unwrap().mode, Mode::Goto);
+        assert!(park.followers.is_empty());
+    }
+
+    #[test]
+    fn burning_raven_keeps_the_native_launch_position_after_its_orbit_target_explodes() {
+        // The live Navy Raven issued Orbit on tick 315, lit its afterburner on
+        // 316, then lost the target on 332. Compare with the explicit client
+        // GotoDirection transition until the next manual order at tick 343.
+        fn replay(explicit: bool) -> Ballpark {
+            let mut park = Ballpark::new(315, 8);
+            let raven = Ball::free(1, 250., 99_300_000., 117.5, 0.128,
+                [1.004771e10, 3.409534e9, -2.752185e11], [0.; 3], FLAG_MASSIVE | FLAG_INTERACTIVE);
+            let mut here = raven.position;
+            here[0] += 5_000.;
+            park.add(raven).unwrap();
+            park.add(Ball::rigid(2, 160., here, 0)).unwrap();
+            here[2] += 30_000.;
+            park.add(Ball::rigid(3, 160., here, 0)).unwrap();
+            park.set_speed_fraction(1, 1.).unwrap();
+            park.orbit(1, 2, 1_000.).unwrap();
+            park.evolve();
+            park.set_max_velocity(1, 356.55307).unwrap();
+            park.set_mass(1, 149_300_000.).unwrap();
+            while park.tick() < 332 { park.evolve(); }
+            let velocity = park.ball(1).unwrap().velocity;
+            assert!(length(velocity) > 100.);
+            if explicit { park.goto_direction(1, velocity).unwrap(); }
+            park.remove(2).unwrap();
+            assert!(park.followers.is_empty());
+            assert_ne!(park.ball(1).unwrap().flags & FLAG_MASSIVE, 0);
+            park
+        }
+        let (mut authoritative, mut client) = (replay(false), replay(true));
+        for tick in 332..=343 {
+            assert_eq!(authoritative.tick(), tick);
+            let launch = client.ball(1).unwrap();
+            assert_eq!(authoritative.ball(1).unwrap().velocity, launch.velocity);
+            assert_eq!(authoritative.ball(1).unwrap().position, launch.position);
+            if tick == 343 {
+                authoritative.launch_missile(missile(4), 3, 1, false).unwrap();
+                assert_eq!(authoritative.ball(4).unwrap().position, launch.position);
+            }
+            authoritative.evolve();
+            client.evolve();
+        }
+    }
+
+    #[test]
+    fn losing_a_cloaked_orbit_target_only_carries_interactive_orbiters_forward() {
+        let mut park = Ballpark::new(0, 8);
+        for id in 1..=4 {
+            let mut b = ship([0., 0., id as f64 * 500.]);
+            b.id = id;
+            b.velocity = [87., 0., 0.];
+            if id == 3 { b.flags &= !FLAG_INTERACTIVE; }
+            park.add(b).unwrap();
+        }
+        park.orbit(2, 1, 100.).unwrap();
+        park.orbit(3, 1, 100.).unwrap();
+        park.follow(4, 1, 100.).unwrap();
+        park.cloak(1).unwrap();
+        assert_eq!(park.ball(2).unwrap().mode, Mode::Goto);
         assert_eq!(park.ball(3).unwrap().mode, Mode::Stop);
+        assert_eq!(park.ball(4).unwrap().mode, Mode::Stop);
         assert!(park.followers.is_empty());
     }
 

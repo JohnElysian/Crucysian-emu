@@ -14,7 +14,7 @@ use crucysian_domain::skills::SkillRejection;
 use crucysian_domain::skills::{
     FILETIME_MINUTE, INITIAL_FREE_REMAPS, MAX_CHARACTER_SKILLS, MAX_QUEUE, QUEUE_WINDOW,
     REMAP_INTERVAL, SkillGrant, SkillRules, StarterSkillManifest, TrainingAttributes, training_end,
-    validate_remap,
+    training_ticks, validate_remap,
 };
 pub(super) use player_mutations::migrate_player_mutations;
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -45,6 +45,10 @@ pub struct QueueUpdate {
     pub request: SkillRequest,
     pub expected_revision: u64,
     pub queue: Vec<QueueEntry>,
+}
+enum QueueEdit {
+    Replace(Vec<QueueEntry>),
+    Append(QueueEntry),
 }
 pub struct GrantSkills {
     pub request: SkillRequest,
@@ -138,7 +142,16 @@ pub struct SkillHistoryEntry {
     pub absolute_points: f64,
 }
 
+// An observed training interval belongs to the account even after a pause,
+// character switch or termination. This is not another copy of skill points.
+pub(super) const TRAINING_CLOCK: &str = "
+    CREATE TABLE account_training_clock(
+        account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+        credited_through INTEGER NOT NULL CHECK(credited_through>0)
+    );";
+
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(TRAINING_CLOCK)?;
     tx.execute_batch(r#"
       CREATE TABLE character_skill_state(
         character_id INTEGER PRIMARY KEY REFERENCES characters(id),
@@ -583,15 +596,9 @@ fn evaluate_effective_attributes(
         character_id: character as u64,
         now_filetime: at,
         at_sim_time: 1,
-        expected_context_revision: Some(context_revision as u64),
+        expected_context_revision: None,
     };
-    let snapshot = crate::dogma::snapshot_with_skills_in_transaction(
-        tx,
-        request,
-        context_revision as u64,
-        10_000,
-        skills,
-    )?;
+    let snapshot = crate::dogma::training_snapshot(tx, request, skills)?;
     evaluator.effective_training_attributes(&snapshot)
 }
 fn remap_info(tx: &Transaction<'_>, character: i64) -> Result<RemapInfo> {
@@ -977,6 +984,11 @@ fn advance(
         if sp < item.skill_points {
             return Err(Error::Integrity("skill training would lose points".into()));
         }
+        // Do not charge idle time after the last queued level to the account.
+        let through = until.min(training.ends);
+        if through > training.started && through > clock.credited_through {
+            credit_through(tx, account, through)?;
+        }
         if sp != item.skill_points {
             tx.prepare_cached("UPDATE skill_progress SET sp=?2 WHERE item_id=?1")?.execute(params![id(item.item_id)?, sp],
             )?;
@@ -1060,6 +1072,7 @@ pub(super) fn rebase_after_pod_loss(
 /// accrues only while the account's entitlement lasts.
 struct SettlementClock {
     last: i64,
+    credited_through: u64,
     wall_now: u64,
     effective: u64,
     entitlement: Option<super::account_profile::AccountProfile>,
@@ -1084,21 +1097,31 @@ fn settlement_clock(
     rules: &SkillRules,
     now: i64,
 ) -> Result<SettlementClock> {
-    let last: i64 = tx.prepare_cached("SELECT last_settled FROM character_skill_state WHERE character_id=?1")?.query_row([character],
-        |r| r.get(0),
-    )?;
+    let (last, credited): (i64, i64) = tx.prepare_cached(
+        "SELECT last_settled,coalesce(credited_through,0) FROM character_skill_state
+         LEFT JOIN account_training_clock ON account_id=?2 WHERE character_id=?1",
+    )?.query_row(params![character, account], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let entitlement = entitlement(tx, account, rules)?;
-    let wall_now = now.max(last) as u64;
+    let wall_now = now.max(last).max(credited) as u64;
     let effective = entitlement
         .as_ref()
         .and_then(|p| p.expires_filetime)
         .map_or(wall_now, |expiry| wall_now.min(expiry).max(last as u64));
     Ok(SettlementClock {
         last,
+        credited_through: credited as u64,
         wall_now,
         effective,
         entitlement,
     })
+}
+fn credit_through(tx: &Transaction<'_>, account: i64, through: u64) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO account_training_clock(account_id,credited_through) VALUES(?1,?2)
+         ON CONFLICT(account_id) DO UPDATE SET credited_through=excluded.credited_through
+         WHERE credited_through<excluded.credited_through",
+    )?.execute(params![account, id(through)?])?;
+    Ok(())
 }
 /// The points a training skill holds at `effective`: accrued from its fixed anchor, and
 /// short of its target until training ends.
@@ -1243,12 +1266,15 @@ fn validate_queue_from_skills(
     if entries.is_empty() { return Ok(()); }
     let mut points: BTreeMap<_, _> = skills.iter().map(|s| (s.type_id, s.skill_points)).collect();
     let mut seen = BTreeSet::new();
-    let mut elapsed = 0_u64;
+    // Test the start of each level against the continuous training time.
+    // Rounding every earlier level up separately can add a spurious tick.
+    let mut elapsed = 0.0;
+    let mut correction = 0.0;
     for entry in entries {
         if !seen.insert((entry.type_id, entry.target_level)) {
             return Err(SkillRejection::QueueSkillAlreadyPresent.into());
         }
-        if new_schedule && elapsed > QUEUE_WINDOW {
+        if new_schedule && elapsed > (QUEUE_WINDOW as f64).next_up() {
             return Err(SkillRejection::QueueTooLong.into());
         }
         let from = *points
@@ -1271,8 +1297,7 @@ fn validate_queue_from_skills(
         let target = rules
             .threshold(entry.type_id, entry.target_level)
             .map_err(invalid)?;
-        let end = training_end(
-            1,
+        let ticks = training_ticks(
             from,
             target,
             attrs
@@ -1280,9 +1305,13 @@ fn validate_queue_from_skills(
                 .map_err(invalid)?,
         )
         .map_err(invalid)?;
-        elapsed = elapsed
-            .checked_add(end - 1)
-            .ok_or(Error::Invalid("skill queue duration overflow"))?;
+        let add = ticks - correction;
+        let sum = elapsed + add;
+        correction = (sum - elapsed) - add;
+        elapsed = sum;
+        if elapsed >= i64::MAX as f64 {
+            return Err(Error::Invalid("skill queue duration overflow"));
+        }
         points.insert(entry.type_id, target as f64);
     }
     Ok(())
@@ -1513,16 +1542,57 @@ pub(super) enum Settlement {
     /// The writer: settles whatever is due.
     Write,
 }
-/// The snapshot settlement would report, computed without writing; `None` when settlement
-/// has work only the writer may do. In-progress training accrues from its fixed anchor, so
-/// persisting each read's points would spend the writer (and a dogma transition comparing
-/// two identical worlds) on nothing a pilot can observe. A completion, a stop or a level
-/// crossing is real work, and goes to the writer with its transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observation {
+    Read,
+    Write,
+    // The caller will only learn the next deadline. No points are
+    // reported, so there is no new training credit to make durable.
+    Deadline,
+}
+
+pub enum TrainingWake {
+    Settle,
+    Idle(Option<u64>),
+}
+
+/// Reuse every guard on a normal skill read, including the training
+/// anchor, subscription, expiry, queue head, SP threshold and Dogma.
+/// Never let the uncredited projection leave this function.
+pub(super) fn training_wake(
+    tx: &Transaction<'_>,
+    request: SkillRequest,
+    rules: &SkillRules,
+    evaluator: Option<&Arc<dyn crate::dogma::DogmaTransitionEvaluator>>,
+) -> Result<TrainingWake> {
+    Ok(match unsettled_snapshot(tx, request, rules, evaluator, Observation::Deadline)? {
+        Some(snapshot) => TrainingWake::Idle(snapshot.next_wake()),
+        None => TrainingWake::Settle,
+    })
+}
+
+impl Storage {
+    /// The skill pump already drained any previous publication. A move
+    /// retargets it without reading an exposed SP balance a second time.
+    pub fn training_wake(&self, request: SkillRequest, rules: Arc<SkillRules>) -> Result<TrainingWake> {
+        let evaluator = self.dogma_transition_evaluator()?;
+        self.read(move |db| {
+            let tx = db.transaction()?;
+            let wake = training_wake(&tx, request, &rules, evaluator.as_ref())?;
+            tx.commit()?;
+            Ok(wake)
+        })
+    }
+}
+/// Project from the fixed anchor without rewriting skill items or starting a
+/// Dogma transition. Before exposing new points, the writer records only the
+/// account time they represent. Idle and repeated reads stay on readers.
 fn unsettled_snapshot(
     tx: &Transaction<'_>,
     request: SkillRequest,
     rules: &SkillRules,
     evaluator: Option<&Arc<dyn crate::dogma::DogmaTransitionEvaluator>>,
+    on: Observation,
 ) -> Result<Option<SkillSnapshot>> {
     let now = owned(tx, request, rules)?;
     valid_sim_time(request)?;
@@ -1542,6 +1612,10 @@ fn unsettled_snapshot(
         || clock.expired()
         || clock.effective >= training.ends
     {
+        return Ok(None);
+    }
+    let advances = clock.effective > training.started && clock.effective > clock.credited_through;
+    if advances && on == Observation::Read {
         return Ok(None);
     }
     // Any inconsistency below is left to settlement, which refuses it as integrity.
@@ -1587,6 +1661,9 @@ fn unsettled_snapshot(
         return Ok(None);
     }
     skill.skill_points = sp;
+    if advances && on == Observation::Write {
+        credit_through(tx, account, clock.effective)?;
+    }
     Ok(Some(result))
 }
 /// A settled snapshot where `on` allows: on a reader, `None` when settlement has work.
@@ -1598,19 +1675,19 @@ pub(super) fn settled_snapshot_on(
     on: Settlement,
 ) -> Result<Option<SkillSnapshot>> {
     match on {
-        Settlement::Read => unsettled_snapshot(tx, request, rules, evaluator.as_ref()),
+        Settlement::Read => unsettled_snapshot(tx, request, rules, evaluator.as_ref(), Observation::Read),
         Settlement::Write => settled_snapshot(tx, request, rules, evaluator).map(Some),
     }
 }
-/// Settle on the writer: in-progress training is reported without writing, as a reader
-/// would; anything due is settled with its dogma transition.
+/// The writer advances the account clock for new observations. Completions
+/// and other changes still settle with their Dogma transition.
 pub(super) fn settled_snapshot(
     tx: &Transaction<'_>,
     request: SkillRequest,
     rules: &SkillRules,
     evaluator: Option<Arc<dyn crate::dogma::DogmaTransitionEvaluator>>,
 ) -> Result<SkillSnapshot> {
-    if let Some(result) = unsettled_snapshot(tx, request, rules, evaluator.as_ref())? {
+    if let Some(result) = unsettled_snapshot(tx, request, rules, evaluator.as_ref(), Observation::Write)? {
         return Ok(result);
     }
     let now = owned(tx, request, rules)?;
@@ -1739,17 +1816,33 @@ impl Storage {
         update: QueueUpdate,
         rules: Arc<SkillRules>,
     ) -> Result<SkillSnapshot> {
+        self.edit_skill_queue(update.request, update.expected_revision, QueueEdit::Replace(update.queue), rules)
+    }
+    pub fn append_skill_queue(
+        &self,
+        request: SkillRequest,
+        expected_revision: u64,
+        entry: QueueEntry,
+        rules: Arc<SkillRules>,
+    ) -> Result<SkillSnapshot> {
+        self.edit_skill_queue(request, expected_revision, QueueEdit::Append(entry), rules)
+    }
+    fn edit_skill_queue(
+        &self,
+        request: SkillRequest,
+        expected_revision: u64,
+        edit: QueueEdit,
+        rules: Arc<SkillRules>,
+    ) -> Result<SkillSnapshot> {
         let evaluator = self.dogma_transition_evaluator()?;
         self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let request = update.request;
             let now = owned(&tx, request, &rules)?;
             let seed = start_transition(&tx, request, &rules, evaluator.clone())?;
             mutable(&tx, request, &rules)?;
             let character = id(request.character_id)?;
             let account = id(request.account_id)?;
-            revision(&tx, character, update.expected_revision)?;
-            check_training_entitlement(&tx, account, &rules, request.now_filetime, &update.queue)?;
+            revision(&tx, character, expected_revision)?;
             let at = settle(
                 &tx,
                 account,
@@ -1759,10 +1852,21 @@ impl Storage {
                 evaluator.as_ref(),
                 request.at_sim_time,
             )?;
+            // A level can have finished since the service observed the revision.
+            // Append to the remaining queue inside this same settlement.
+            let entries = match edit {
+                QueueEdit::Replace(entries) => entries,
+                QueueEdit::Append(entry) => {
+                    let mut entries = queue(&tx, character)?;
+                    entries.push(entry);
+                    entries
+                }
+            };
+            check_training_entitlement(&tx, account, &rules, at, &entries)?;
             let effective = effective_attributes(&tx, character, &rules, at, evaluator.as_ref())?;
-            validate_queue(&tx, character, &rules, &update.queue, true, effective)?;
+            validate_queue(&tx, character, &rules, &entries, true, effective)?;
             stop(&tx, character, at, true)?;
-            store_queue(&tx, character, &update.queue)?;
+            store_queue(&tx, character, &entries)?;
             begin(
                 &tx,
                 account,
@@ -2120,6 +2224,105 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn append_settles_finished_levels_before_extending_the_queue() -> Result<()> {
+        let dir = tempdir()?;
+        let db = fixture(&dir.path().join("append.sqlite"))?;
+        let pilot = db.create_character_transaction(command(1, "Append Pilot", 1))?.character_id;
+        let rules = Arc::clone(skill_manifest().rules());
+        let start = request(pilot, 1);
+        let revision = db.current_skill_revision(start, rules.clone())?;
+        let first = db.start_skill_training(start, revision, 3300, rules.clone())?;
+        let after = request(pilot, first.training.unwrap().ends + 1);
+        let entry = QueueEntry { type_id: 3301, target_level: 2 };
+        let next = db.append_skill_queue(after, first.revision, entry, rules.clone())?;
+        assert_eq!(next.queue, [entry]);
+        assert_eq!(next.training.unwrap().started, after.now_filetime);
+        assert_eq!(next.skills[0].level, 2);
+        assert!(matches!(
+            db.append_skill_queue(after, first.revision, entry, rules),
+            Err(Error::SkillRejected(SkillRejection::StaleSnapshot))
+        ));
+        assert_eq!(db.pending_skill_events(1, pilot, 16)?.iter()
+            .filter(|event| event.kind == SkillEventKind::Completed).count(), 1);
+        db.shutdown()
+    }
+
+    #[test]
+    fn displayed_points_and_account_minutes_survive_clock_reversal_and_reopen() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("training-clock.sqlite");
+        let db = fixture(&path)?;
+        let a = db.create_character_transaction(command(1, "First Timer", 1))?.character_id;
+        let b = db.create_character_transaction(command(1, "Second Timer", 2))?.character_id;
+        let rules = Arc::clone(skill_manifest().rules());
+        let at = |pilot, wall: u64, sim: u64| SkillRequest {
+            at_sim_time: (1 + sim * FILETIME_MINUTE) as i64,
+            ..request(pilot, 1 + wall * FILETIME_MINUTE)
+        };
+        let rev = db.current_skill_revision(at(a, 0, 0), rules.clone())?;
+        let started = db.start_skill_training(at(a, 0, 0), rev, 3300, rules.clone())?;
+        let ends = started.training.as_ref().unwrap().ends;
+        db.start_ledger();
+        // Moves should not durably charge an account for unpublished
+        // fractions of a level. Completion still needs full settlement.
+        assert!(matches!(
+            db.training_wake(at(a, 10, 10), rules.clone())?,
+            TrainingWake::Idle(Some(end)) if end == ends
+        ));
+        assert!(matches!(
+            db.training_wake(SkillRequest { now_filetime: ends, ..at(a, 10, 10) }, rules.clone())?,
+            TrainingWake::Settle
+        ));
+        assert!(db.take_ledger().iter().all(|cost| !cost.writer));
+        let displayed = db.skills_snapshot(at(a, 10, 10), rules.clone())?;
+        assert!(db.take_ledger().iter().any(|cost| cost.writer && cost.jobs > cost.unchanged));
+        assert_eq!(displayed.skills[0].skill_points, 550.0);
+        assert_eq!(displayed.revision, started.revision);
+        db.shutdown()?;
+        drop(db);
+        let db = Storage::open(&path, 4)?;
+        let earlier = db.skills_snapshot(at(a, 5, 11), rules.clone())?;
+        assert_eq!(earlier.skills, displayed.skills);
+        let paused = db.pause_skill_training(at(a, 5, 12), earlier.revision, rules.clone())?;
+        assert_eq!(paused.skills[0].skill_points, 550.0);
+        let rev = db.current_skill_revision(at(b, 5, 13), rules.clone())?;
+        let started = db.start_skill_training(at(b, 5, 13), rev, 3300, rules.clone())?;
+        assert_eq!(started.training.unwrap().started, at(b, 10, 13).now_filetime);
+        let same = db.skills_snapshot(at(b, 10, 18), rules.clone())?;
+        assert_eq!(same.skills[0].skill_points, 250.0);
+        let done = db.pause_skill_training(at(b, 30, 38), same.revision, rules.clone())?;
+        assert_eq!(done.skills[0].skill_points, 850.0);
+        db.shutdown()?;
+        drop(db);
+        let db = Storage::open(&path, 4)?;
+        let saved = |who| db.skills_snapshot(at(who, 60, 68), rules.clone());
+        assert_eq!(saved(a)?.total_skill_points() + saved(b)?.total_skill_points(), 1000.0 + 900.0);
+        db.shutdown()
+    }
+
+    #[test]
+    fn queue_start_window_counts_fractional_ticks_only_once() -> Result<()> {
+        let rules = skill_manifest();
+        let attrs = TrainingAttributes::new([17.0, 17.0, 20.0, 27.0, 18.0]).unwrap();
+        let mut skills = [
+            SkillProgress { item_id: 1, type_id: 3300, skill_points: 1415.0, level: 2, training: false },
+            SkillProgress { item_id: 2, type_id: 3301, skill_points: 0.0, level: 0, training: false },
+        ];
+        let queue = [(3300, 3), (3300, 4), (3301, 1), (3301, 2), (3301, 3), (3301, 4)]
+            .map(|(type_id, target_level)| QueueEntry { type_id, target_level });
+        // 51,840 points at 36 SP/min. The sixth level starts exactly one day later.
+        validate_queue_from_skills(rules.rules(), &skills, &queue, true, attrs)?;
+        skills[0].skill_points += 1.0;
+        validate_queue_from_skills(rules.rules(), &skills, &queue, true, attrs)?;
+        let slower = TrainingAttributes::new([17.0, 17.0, 21.0, 26.0, 18.0]).unwrap();
+        assert!(matches!(
+            validate_queue_from_skills(rules.rules(), &skills, &queue, true, slower),
+            Err(Error::SkillRejected(SkillRejection::QueueTooLong))
+        ));
+        Ok(())
+    }
+
     /// The writer keeps its last skill and location reads; none may outlive a change
     /// that reaches them: its own writes (including triggers), a rollback, or a commit
     /// by another connection.
@@ -2321,7 +2524,7 @@ mod tests {
         )?;
         assert_eq!(partial.skills[0].skill_points, 550.0);
         assert_eq!(partial.skills[0].level, 1);
-        // In-progress training is reported as settlement would, without writing it.
+        // Observing progress advances the account clock, not the stored skill.
         let stored = db.current_skills_snapshot(
             request(created.character_id, 1 + 10 * FILETIME_MINUTE),
             Arc::clone(&rules),

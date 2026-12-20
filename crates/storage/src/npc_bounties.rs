@@ -49,7 +49,7 @@ const MAX_PAYOUTS_PER_TURN: i64 = 32;
 /// below this).
 const MAX_KILL_BOUNTY_MINOR: i64 = 100_000_000_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct BountyKill {
     pub character_id: u64,
     pub solar_system_id: u64,
@@ -64,39 +64,30 @@ pub struct BountyPaid {
     pub balance_after_minor: i64,
 }
 
-impl Storage {
-    /// Record one kill's bounty; the pilot's payout falls due `BOUNTY_PAYOUT_DELAY`
-    /// after their first unpaid kill.
-    pub fn record_npc_bounty(&self, kill: BountyKill) -> Result<()> {
-        if kill.type_id == 0
-            || !(1..=MAX_KILL_BOUNTY_MINOR).contains(&kill.amount_minor)
-            || kill.now_filetime <= 0
-        {
-            return Err(Error::Invalid("invalid NPC bounty"));
-        }
-        let character = id(kill.character_id)?;
-        let system = id(kill.solar_system_id)?;
-        let due = kill
-            .now_filetime
-            .checked_add(BOUNTY_PAYOUT_DELAY)
-            .ok_or(Error::Invalid("bounty due time overflow"))?;
-        self.call(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.prepare_cached(
-                "INSERT INTO npc_bounty_kills VALUES(?1,?2,?3,1,?4)
-                 ON CONFLICT(character_id,solar_system_id,type_id)
-                 DO UPDATE SET kills=kills+1, amount_minor=amount_minor+excluded.amount_minor",
-            )?
-            .execute(params![character, system, i64::from(kill.type_id), kill.amount_minor])?;
-            tx.prepare_cached(
-                "INSERT INTO npc_bounty_due VALUES(?1,?2) ON CONFLICT(character_id) DO NOTHING",
-            )?
-            .execute(params![character, due])?;
-            tx.commit()?;
-            Ok(())
-        })
+/// The payout is due twenty minutes after the earliest unpaid kill, even if
+/// another system's worker reached storage first.
+pub(super) fn record_kill(tx: &Transaction<'_>, kill: BountyKill) -> Result<()> {
+    if kill.type_id == 0 || !(1..=MAX_KILL_BOUNTY_MINOR).contains(&kill.amount_minor) || kill.now_filetime <= 0 {
+        return Err(Error::Invalid("invalid NPC bounty"));
     }
+    let character = id(kill.character_id)?;
+    let system = id(kill.solar_system_id)?;
+    let due = kill.now_filetime.checked_add(BOUNTY_PAYOUT_DELAY).ok_or(Error::Invalid("bounty due time overflow"))?;
+    tx.prepare_cached(
+        "INSERT INTO npc_bounty_kills VALUES(?1,?2,?3,1,?4)
+         ON CONFLICT(character_id,solar_system_id,type_id)
+         DO UPDATE SET kills=kills+1, amount_minor=amount_minor+excluded.amount_minor",
+    )?
+    .execute(params![character, system, i64::from(kill.type_id), kill.amount_minor])?;
+    tx.prepare_cached(
+        "INSERT INTO npc_bounty_due VALUES(?1,?2) ON CONFLICT(character_id)
+         DO UPDATE SET due_filetime=MIN(due_filetime,excluded.due_filetime)",
+    )?
+    .execute(params![character, due])?;
+    Ok(())
+}
 
+impl Storage {
     /// Whether any pilot's bounties are due: a read, so an idle sweep never
     /// takes the writer.
     pub fn npc_bounties_due(&self, now_filetime: i64) -> Result<bool> {
@@ -196,7 +187,7 @@ fn pay_pilot(tx: &Transaction<'_>, character: i64, now: i64) -> Result<Option<i6
 
 /// The pilot's corporation's tax rate and the wallet it is paid into: a player
 /// corporation's master division, or the NPC corporation's share of the sink.
-fn corporation_tax(tx: &Transaction<'_>, character: i64) -> Result<Option<(Party, f64)>> {
+pub(crate) fn corporation_tax(tx: &Transaction<'_>, character: i64) -> Result<Option<(Party, f64)>> {
     let Some(corporation) = tx
         .prepare_cached("SELECT corporation_id FROM current_corporation_memberships WHERE character_id=?1")?
         .query_row([character], |r| r.get::<_, i64>(0))
@@ -267,9 +258,20 @@ mod tests {
         let kill = |system, type_id, amount_minor, now_filetime| BountyKill {
             character_id: pilot.character, solar_system_id: system, type_id, amount_minor, now_filetime,
         };
-        pilot.db.record_npc_bounty(kill(30_000_135, 21981, 1_100_000, 1_000))?;
-        pilot.db.record_npc_bounty(kill(30_000_135, 21981, 1_100_000, 2_000))?;
-        pilot.db.record_npc_bounty(kill(30_000_142, 23338, 900_000, 3_000))?;
+        use crate::space_events::SpaceEvent;
+        let first = kill(30_000_135, 21981, 1_100_000, 1_000);
+        let record = |seq, kill| pilot.db.record_space_event([seq; 16], SpaceEvent::Bounty(kill).into());
+        pilot.db.call(|conn| Ok(conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON space_event_receipts
+             BEGIN SELECT RAISE(ABORT,'simulated receipt failure'); END;"
+        )?))?;
+        assert!(record(1, first).is_err());
+        assert!(!pilot.db.npc_bounties_due(i64::MAX)?);
+        pilot.db.call(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_receipt")?))?;
+        record(3, kill(30_000_142, 23338, 900_000, 3_000))?;
+        record(1, first)?;
+        record(1, first)?;
+        record(2, first)?; // Even identical kills in one tick earn separate bounties.
         let due = 1_000 + BOUNTY_PAYOUT_DELAY;
         assert!(!pilot.db.npc_bounties_due(due - 1)? && pilot.db.pay_due_npc_bounties(due - 1)?.is_empty());
         assert!(pilot.db.npc_bounties_due(due)?);
@@ -282,7 +284,7 @@ mod tests {
             let mut query = conn.prepare(
                 "SELECT j.ref_type,e.delta,j.owner_id1,j.owner_id2,j.reference_id,j.reason FROM general_wallet_journal j
                  JOIN wallet_entries e ON e.op=j.operation AND e.wallet_id=j.wallet_id
-                 WHERE j.wallet_id=?1 ORDER BY j.transaction_id",
+                 WHERE j.wallet_id=?1 AND j.ref_type IN (85,92) ORDER BY j.transaction_id",
             )?;
             let rows = query.query_map([wallet], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?,
@@ -296,7 +298,10 @@ mod tests {
             prize(2_200_000, 30_000_135, "{NBL: {21981: 2}}"), taxed(242_000, 30_000_135),
             prize(900_000, 30_000_142, "{NBL: {23338: 1}}"), taxed(99_000, 30_000_142),
         ]);
+        let pilot = pilot.restarted()?;
+        pilot.db.record_space_event([1; 16], SpaceEvent::Bounty(first).into())?;
         assert!(!pilot.db.npc_bounties_due(i64::MAX)?);
+        assert!(pilot.db.pay_due_npc_bounties(i64::MAX)?.is_empty());
         Ok(())
     }
 

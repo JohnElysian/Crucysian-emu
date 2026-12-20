@@ -5,8 +5,6 @@ use crucysian_domain::flags;
 use rusqlite::{TransactionBehavior, params};
 use space_cargo::{ContainerKind, JETCAN_LIFETIME, JETCAN_TYPE, SpaceContainer};
 
-/// More stacks than this are not moved out of a wreck in one write.
-const MOST_STACKS: usize = item_moves::SPACE_CUSTODY_CHUNK_ITEMS;
 /// How the client knows a blueprint copy: its `singleton`, and, below zero, its
 /// quantity.
 const BLUEPRINT_COPY: i64 = 2;
@@ -18,7 +16,8 @@ pub struct SalvageRequest {
     pub system: u64,
     pub context: u64,
     pub at_sim: i64,
-    /// The wreck, if it is one storage has.
+    /// Every wreck with loot has a durable item ID. Only empty, transient
+    /// targets have no storage row.
     pub wreck: Option<u64>,
     pub position: [f64; 3],
     pub hold_capacity: f64,
@@ -41,8 +40,8 @@ pub enum SalvageOutcome {
 impl Storage {
     pub fn salvage_wreck(&self, request: SalvageRequest) -> Result<SalvageOutcome> {
         let (character, ship, system) = (id(request.character)?, id(request.ship)?, id(request.system)?);
-        let (wreck, at_sim) = (request.wreck, request.at_sim);
-        let outcome = self.call(move |conn| {
+        let at_sim = request.at_sim;
+        self.call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if !space_mining::flies(&tx, character, ship, system, request.context)? {
                 return Err(Error::Conflict("salvaging ship changed"));
@@ -65,7 +64,7 @@ impl Storage {
             for &(type_id, quantity) in &request.materials {
                 let unit: f64 = tx.prepare_cached("SELECT volume FROM static_cache_600004 WHERE typeID=?1")?
                     .query_row([type_id], |row| row.get(0))?;
-                let fit = space_mining::whole_units(free.max(0.0), unit).min(u64::from(quantity));
+                let fit = item_moves::units_that_fit(free, unit).min(u64::from(quantity));
                 overloaded |= fit < u64::from(quantity);
                 if fit > 0 {
                     free -= fit as f64 * unit;
@@ -75,16 +74,12 @@ impl Storage {
             if !gained.is_empty() {
                 item_moves::bump_revision(&tx, character)?;
             }
+            if let Some(wreck) = request.wreck {
+                space_cargo::retire_salvaged_wreck(&tx, id(wreck)?, system, at_sim)?;
+            }
             tx.commit()?;
             Ok(SalvageOutcome::Salvaged { gained, overloaded, can })
-        })?;
-        if let (Some(wreck), SalvageOutcome::Salvaged { .. }) = (wreck, &outcome) {
-            // A wreck left standing in storage goes when it expires.
-            if let Err(error) = self.clear_space_wreck(wreck, request.system, at_sim) {
-                eprintln!("salvaged wreck {wreck} not cleared: {error:#}");
-            }
-        }
-        Ok(outcome)
+        })
     }
 
     /// What a ship carries: each stack's type and how many.
@@ -126,9 +121,14 @@ fn empty_into_can(
     at_sim: i64,
 ) -> Result<std::result::Result<Option<SpaceContainer>, (f64, f64)>> {
     let from = id(wreck.item_id)?;
-    let held = tx.prepare_cached("SELECT i.id,m.flag_id,m.encoded_singleton FROM items i JOIN item_metadata m ON m.item_id=i.id WHERE i.location_id=?1 ORDER BY i.id")?
-        .query_map([from], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))?
+    // This is one same-owner replacement, not a sequence of pilot loot moves.
+    // Its bound is the number of stacks a loss can leave in a wreck.
+    let held = tx.prepare_cached("SELECT i.id,m.flag_id,m.encoded_singleton FROM items i JOIN item_metadata m ON m.item_id=i.id WHERE i.location_id=?1 ORDER BY i.id LIMIT ?2")?
+        .query_map(params![from, super::combat::MAX_LOST_ITEMS as i64 + 1], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if held.len() > super::combat::MAX_LOST_ITEMS {
+        return Err(Error::Integrity("wreck exceeds the ship-loss item bound".into()));
+    }
     if held.is_empty() {
         return Ok(Ok(None));
     }
@@ -138,7 +138,7 @@ fn empty_into_can(
     for flag in held.iter().map(|(_, flag, _)| *flag).collect::<std::collections::BTreeSet<_>>() {
         volume += item_moves::used_volume_at(tx, from, flag)?;
     }
-    if held.len() > MOST_STACKS || volume > most {
+    if volume > most + item_moves::SPACE_MARGIN {
         return Ok(Err((volume, most)));
     }
     let can = characters::allocate_skill_item(tx, &characters::StaticIdCheck::load(tx)?)?;
@@ -148,14 +148,14 @@ fn empty_into_can(
         type_id: JETCAN_TYPE as u32,
         kind: ContainerKind::Jetcan,
         launcher: None,
-        abandoned: false,
         emptied: false,
         created_sim: at_sim,
         expires_sim: at_sim.saturating_add(JETCAN_LIFETIME),
         ..wreck
     })?;
+    let mut move_item = tx.prepare_cached("UPDATE items SET location_id=?2 WHERE id=?1")?;
     for (item, _, singleton) in held {
-        tx.prepare_cached("UPDATE items SET location_id=?2 WHERE id=?1")?.execute(params![item, can])?;
+        move_item.execute(params![item, can])?;
         item_moves::restore_metadata(tx, item, 0, singleton)?;
     }
     Ok(Ok(Some(standing)))

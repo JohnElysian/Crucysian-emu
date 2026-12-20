@@ -82,6 +82,8 @@ career_agents = "runtime/catalogs/career-agents.json"
 faction_warfare = "runtime/catalogs/faction-warfare.json"
 epic_arcs = "runtime/catalogs/epic-arcs.json"
 agent_locations = "runtime/catalogs/agent-locations.json"
+# Room layouts, encounter links and spawn anchors for this client build.
+dungeons = "runtime/catalogs/dungeons-360229-v2.json"
 certificates = "runtime/catalogs/certificates.json"
 # Starting insurance prices and the record of where they came from.
 insurance_prices = "runtime/catalogs/esi-insurance-20261103T143617765622Z.json"

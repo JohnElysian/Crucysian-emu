@@ -14,5 +14,8 @@ num-bigint = "0.5"
 num-traits = "0.2.19"
 unicode-normalization = "0.1.25"
 
+[features]
+day-test = []
+
 [lints]
 workspace = true

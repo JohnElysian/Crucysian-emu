@@ -46,11 +46,14 @@ impl SimulationClock {
         let ticks = u64::try_from(at.saturating_sub(self.anchor)).unwrap_or(0);
         let elapsed = std::time::Duration::from_secs(ticks / PER_SECOND)
             + std::time::Duration::from_nanos(ticks % PER_SECOND * 100);
+        #[cfg(feature = "day-test")]
+        if let Some(when) = crate::clock::exercise::after(self.started, elapsed) {
+            return Some(when);
+        }
         self.started.checked_add(elapsed)
     }
     fn at(&self, now: Instant) -> Result<i64, SimClockError> {
-        let elapsed = now
-            .checked_duration_since(self.started)
+        let elapsed = crate::clock::game_elapsed(self.started, now)
             .ok_or(SimClockError::BeforeAnchor)?;
         let ticks = u128::from(elapsed.as_secs())
             .checked_mul(TICKS_PER_SECOND)

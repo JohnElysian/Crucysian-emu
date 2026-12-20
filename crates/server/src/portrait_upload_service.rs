@@ -145,7 +145,7 @@ impl PortraitUploadService {
     /// Call from the HTTP route without blocking its async executor. None is a real missing image.
     pub async fn get_jpeg(&self, character_id: u64, size: u32) -> Result<PortraitResponse> {
         ensure!(
-            matches!(size, 32 | 64 | 128 | 256 | 512 | 1024),
+            matches!(size, 32 | 64 | 100 | 128 | 256 | 512 | 1024),
             "unsupported portrait size"
         );
         let db = self.storage.clone();
@@ -304,7 +304,7 @@ fn decode_portrait(jpeg: &[u8]) -> Result<image::DynamicImage> {
     decode_square_jpeg(jpeg, 512)
 }
 fn decode_square_jpeg(jpeg: &[u8], size: u32) -> Result<image::DynamicImage> {
-    ensure!(matches!(size, 32 | 64 | 128 | 256 | 512 | 1024), "unsupported portrait size");
+    ensure!(matches!(size, 32 | 64 | 100 | 128 | 256 | 512 | 1024), "unsupported portrait size");
     ensure!(
         jpeg.len() <= MAX_PORTRAIT_JPEG_BYTES
             && jpeg.starts_with(&[0xff, 0xd8])
@@ -339,6 +339,9 @@ mod tests {
         let path = root.join("3019371_512.jpg");
         std::fs::write(&path, &jpeg)?;
         let small = local_npc_portrait(&root, 3019371, 128)?.context("derived JPEG")?;
+        let agent = local_npc_portrait(&root, 3019371, 100)?.context("agent list JPEG")?;
+        assert_eq!(decode_square_jpeg(&agent, 100)?.dimensions(), (100, 100));
+        assert!(decode_portrait(&agent).is_err());
         assert_eq!(decode_square_jpeg(&small, 128)?.dimensions(), (128, 128));
         assert_eq!(local_npc_portrait(&root, 3019371, 512)?.unwrap().as_ref(), jpeg);
         assert!(local_npc_portrait(&root, 3019412, 256)?.is_none());

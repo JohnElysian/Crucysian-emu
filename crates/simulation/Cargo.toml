@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 crucysian-domain = { path = "../domain" }
+foldhash = "0.2"
 thiserror.workspace = true
 
 [lints]

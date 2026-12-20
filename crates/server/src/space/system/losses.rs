@@ -12,7 +12,7 @@ use crucysian_simulation::{
     combat::{Applied, Damage},
     destiny::{Ball, FLAG_INTERACTIVE, Vector},
 };
-use crucysian_storage::{combat::LossDebris, kills::LossReport, space_cargo::{ContainerKind, LootedWreck, SpaceContainer}};
+use crucysian_storage::{kills::LossReport, space_cargo::NpcWreck, space_events::SpaceEvent};
 use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::sync::oneshot;
 
@@ -21,6 +21,20 @@ use super::super::combat::Owner;
 /// Target `explosionDelayWreck` (1162), in simulation clock units.
 const DUMMY_WRECK_LIFETIME: i64 = 7_200_000 * 10_000;
 const LOSS_RETRY_MAX: Duration = Duration::from_secs(8);
+
+/// Keep administrative wreck rights separate from a combat final blow.
+#[derive(Clone, Copy)]
+pub(super) enum Cause {
+    Combat(i64),
+    Nuke { character: u64, corporation: u64 },
+    Other,
+}
+
+impl Cause {
+    pub(super) fn shooter(self) -> Option<i64> {
+        if let Self::Combat(ball) = self { Some(ball) } else { None }
+    }
+}
 
 pub(super) struct PendingLoss {
     job: LossJob,
@@ -81,13 +95,18 @@ impl SystemTask {
         };
         let (applied, deltas) = hit(seat, u64::try_from(target)?, self.now)?;
         let killed = seat.destroyed() && !seat.dying;
+        let victim = seat.owner;
+        if applied.total() > 0.0 && shot.by != target
+            && let Some(shooter) = self.combat.seats.get(&shot.by)
+        {
+            self.performance.hit(shooter.owner, victim, killed);
+        }
         self.note_wound(target, shot, applied.total());
         if killed {
-            if let Some(entity) = self.entities.by_ball.get_mut(&target) { entity.killer = Some(shot.by); }
             self.award_bounty(target, shot.by);
             self.punish_kill(target, shot.by);
             self.offend_faction(target, shot.by);
-            self.begin_loss(target, true);
+            self.begin_loss(target, Cause::Combat(shot.by));
         } else {
             for delta in deltas {
                 self.attribute_changes(target, Some(delta));
@@ -96,8 +115,7 @@ impl SystemTask {
         Ok(applied.total())
     }
 
-    /// `shot`: whoever shot it killed it, rather than its own pilot or a GM.
-    pub(super) fn begin_loss(&mut self, ball: i64, shot: bool) {
+    pub(super) fn begin_loss(&mut self, ball: i64, cause: Cause) {
         let Some(position) = self.park.ball(ball).map(|body| body.position) else {
             return;
         };
@@ -115,12 +133,12 @@ impl SystemTask {
 
         let Owner::Pilot { account, character } = owner else {
             match owner {
-                Owner::Entity { .. } => self.remove_entity(ball, true),
-                _ => self.dummy_loss(ball, position),
+                Owner::Entity { .. } => self.remove_entity(ball, Some(cause)),
+                _ => self.dummy_loss(ball, position, cause),
             }
             return;
         };
-        let report = self.loss_report(ball, character, shot);
+        let report = self.loss_report(ball, character, cause.shooter().is_some());
         self.law_departure(character, ball);
         self.cancel_wave(character);
         let Ok(ship) = u64::try_from(ball) else {
@@ -254,41 +272,44 @@ impl SystemTask {
         }
     }
 
-    fn dummy_loss(&mut self, ship: i64, position: Vector) {
+    fn dummy_loss(&mut self, ship: i64, position: Vector, cause: Cause) {
         let Some((_, kind)) = self.dummies.remove(&ship) else {
             return;
         };
         self.park.remove(ship);
         self.combat.seats.remove(&ship);
-        self.empty_wreck(ship, position, kind, super::OWNER_SYSTEM);
+        if let Cause::Nuke { character, corporation } = cause {
+            self.empty_wreck(ship, position, kind, character, Some(corporation));
+        } else {
+            self.empty_wreck(ship, position, kind, super::OWNER_SYSTEM, None);
+        }
     }
 
     /// The wreck of an NPC, holding its loot for the pilot who killed it.
-    pub(super) fn npc_wreck(&mut self, ship: i64, position: Vector, ty: &NpcType, owner: u64, killer: Option<i64>) {
-        let killer = killer.and_then(|ball| Some(&self.ships.get(&u64::try_from(ball).ok()?)?.slim));
+    pub(super) fn npc_wreck(&mut self, ship: i64, position: Vector, ty: &NpcType, owner: u64, cause: Cause) {
+        if let Cause::Nuke { character, corporation } = cause {
+            return self.empty_wreck(ship, position, ty.wreck, character, Some(corporation));
+        }
+        let killer = cause.shooter().and_then(|ball| Some(&self.ships.get(&u64::try_from(ball).ok()?)?.slim));
         let Some((character, corporation)) = killer.map(|slim| (slim.character_id, slim.corporation_id)) else {
-            return self.empty_wreck(ship, position, ty.wreck, owner);
+            return self.empty_wreck(ship, position, ty.wreck, owner, None);
         };
         let loot = ty.loot.roll(&mut self.combat.rng);
-        let Some(wreck) = (!loot.is_empty()).then(|| self.profiles.item_id()).flatten() else {
-            return self.empty_wreck(ship, position, ty.wreck, owner);
-        };
+        if loot.is_empty() {
+            return self.empty_wreck(ship, position, ty.wreck, character, Some(corporation));
+        }
         self.exploding.insert(ship);
-        let container = SpaceContainer {
-            item_id: wreck,
+        self.record_event(SpaceEvent::Wreck(NpcWreck {
+            system: self.statics.system_id(),
             type_id: ty.wreck.type_id,
-            kind: ContainerKind::Wreck,
             owner: character,
             owner_corporation: corporation,
             launcher: u64::try_from(ship).ok(),
-            abandoned: false,
-            emptied: false,
             created_sim: self.now.0,
             expires_sim: self.now.0.saturating_add(DUMMY_WRECK_LIFETIME),
-        };
-        let slim = crate::space::loss::debris_slim(&LossDebris { container, empty: false });
-        let unopened = Some(Box::new(LootedWreck { container, position, loot }));
-        self.stand_transient(debris(ty.wreck, Debris { slim, container: None, unopened }, position), container.expires_sim);
+            position,
+            loot,
+        }));
     }
 
     pub(super) fn stand_transient(&mut self, wreck: (Ball, Debris), expires: i64) {
@@ -298,21 +319,22 @@ impl SystemTask {
         }
     }
 
-    fn empty_wreck(&mut self, ship: i64, position: Vector, kind: DebrisType, owner_id: u64) {
+    fn empty_wreck(&mut self, ship: i64, position: Vector, kind: DebrisType, owner_id: u64, corporation_id: Option<u64>) {
         self.exploding.insert(ship);
         if let Some(wreck) = crucysian_domain::ids::next_transient_id() {
-            // A transient wreck (`ids::SPACE_TRANSIENT`) holds nothing and no one has
-            // rights to it; it is no container in storage.
+            // No loot means no storage container. The pilot who won the wreck
+            // still owns it, with the same corporation policy as a filled wreck.
+            let rights = corporation_id.map(|_| crate::space::loss::loot_rights(owner_id, corporation_id, false));
             let slim = DebrisSlim {
                 item_id: wreck as u64,
                 type_id: kind.type_id,
                 owner_id,
-                corporation_id: None,
-                loot_rights: Some(Vec::new()),
+                corporation_id,
+                loot_rights: Some(rights.unwrap_or_default()),
                 wreck: Some(WreckSlim { launcher_id: Some(ship), empty: true }),
             };
             let expires = self.now.0.saturating_add(DUMMY_WRECK_LIFETIME);
-            self.stand_transient(debris(kind, Debris { slim, container: None, unopened: None }, position), expires);
+            self.stand_transient(debris(kind, Debris { slim, container: None }, position), expires);
         }
     }
 

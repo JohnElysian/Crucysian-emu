@@ -28,6 +28,7 @@ $headless = [bool]$Rehearse
 if (-not $headless) { [void][Crucysian.Setup.Native]::UsePerMonitorDpi() }
 . (Join-Path $PSScriptRoot 'Work.ps1')
 . (Join-Path $PSScriptRoot 'Gate.ps1')
+. (Join-Path $PSScriptRoot 'Pilots.ps1')
 
 $WindowTitle = 'Crucysian Setup'
 
@@ -46,6 +47,7 @@ $Builder = Get-Program 'crucysian-builder'
 $Server = Get-Program 'crucysian-server'
 $MarketServer = Get-Program 'crucysian-market-server'
 $MarketSeed = Get-Program 'crucysian-market-seed'
+$Pilots = Get-Program 'crucysian-pilots'
 $LanClient = Get-Program 'crucysian-client'
 # Only a copy that builds something gets the build tools and the build steps.
 $Building = $Builder.FromSource -or $Server.FromSource
@@ -58,6 +60,7 @@ $P = @{
     Server        = $Server.Path
     MarketServer  = $MarketServer.Path
     MarketSeed    = $MarketSeed.Path
+    Pilots        = $Pilots.Path
     LanClient     = $LanClient.Path
     ClientSetup   = Join-Path $root 'ClientSETUP'
     Config        = Join-Path $root 'config\default.toml'
@@ -369,9 +372,8 @@ function Start-Work {
         }
         $cargoEnv = @{ CARGO_TERM_PROGRESS_WHEN = 'always'; CARGO_TERM_PROGRESS_WIDTH = '100'; CARGO_TERM_COLOR = 'never' }
         if ([Crucysian.Setup.Native]::InstalledMemoryGb() -lt 8) { $cargoEnv.CARGO_BUILD_JOBS = '2' }
-        # Built exactly as Start.bat builds them (builder, then server), so its first start rebuilds nothing.
-        # A copy without the builder's source (CRUCYSIAN_FROM_SOURCE=1) uses the ready-made
-        # builder and builds only the server.
+        # Build the programs individually as Start.bat does. A public source build
+        # still uses its ready-made builder.
         $build = @($bootstrap)
         $serverFrom = if ($Builder.FromSource) { $BuilderBuildShare } else { 0.0 }
         $cargoStart = {
@@ -386,7 +388,8 @@ function Start-Work {
         }
         $build += New-Task -Step 3 -From $serverFrom -To 0.79 -Name 'build crucysian-server' -Data @{ Env = $cargoEnv; Package = 'crucysian-server'; Tail = $ServerBuildTail; Lookups = $lookups } -Start $cargoStart -Fraction $cargoFraction
         $build += New-Task -Step 3 -From 0.79 -To 0.94 -Name 'build market server' -Data @{ Env = $cargoEnv; Package = 'crucysian-market-server'; Tail = @(); Lookups = $lookups } -Start $cargoStart -Fraction $cargoFraction
-        $build += New-Task -Step 3 -From 0.94 -To 1.0 -Name 'build market seeder' -Data @{ Env = $cargoEnv; Package = 'crucysian-market-seed'; Tail = @(); Lookups = $lookups } -Start $cargoStart -Fraction $cargoFraction
+        $build += New-Task -Step 3 -From 0.94 -To 0.97 -Name 'build market seeder' -Data @{ Env = $cargoEnv; Package = 'crucysian-market-seed'; Tail = @(); Lookups = $lookups } -Start $cargoStart -Fraction $cargoFraction
+        $build += New-Task -Step 3 -From 0.97 -To 1.0 -Name 'build pilot manager' -Data @{ Env = $cargoEnv; Package = 'crucysian-pilots'; Tail = @(); Lookups = $lookups } -Start $cargoStart -Fraction $cargoFraction
         [void](Start-Lane 'build' $build { $S.BuildDone = $true; Test-ReadyToConnect })
     }
     $found = Find-Client
@@ -584,6 +587,19 @@ function Show-Settings([string]$Mode) {
     $S.SettingsMode = $Mode
     $S.SettingsWanted = $false
     $c = $T.settings
+    $UI.SettingsSave.Content = $c.First
+    $UI.PilotSave.Content = if ($Mode -eq 'first') { $c.First } else { $c.Save }
+    [Windows.Automation.AutomationProperties]::SetName($UI.SettingsSave, [string]$UI.SettingsSave.Content)
+    [Windows.Automation.AutomationProperties]::SetName($UI.PilotSave, [string]$UI.PilotSave.Content)
+    $UI.SettingsCancel.Visibility = if ($Mode -eq 'first') { 'Collapsed' } else { 'Visible' }
+    $UI.PilotCancel.Visibility = $UI.SettingsCancel.Visibility
+    # A late market check can turn an already open card into a first setup.
+    # Keep the current page and every unsaved choice in that case.
+    if ($UI.Settings.Visibility -eq 'Visible') {
+        if ($Mode -eq 'first') { $S.RunMarketSeed = $true; Set-GateMode 'dormant' }
+        Update-PilotRow -Now
+        return
+    }
     $current = $S.Settings
     $dev = [bool]$current.dev_mode
     # With development mode on, game time is off by the mode; the player's own choice for
@@ -594,11 +610,9 @@ function Show-Settings([string]$Mode) {
     $UI.MarketNpc.IsChecked = $current.seed -ne 'every-item'
     $UI.MarketEveryItem.IsChecked = $current.seed -eq 'every-item'
     $UI.MarketReplenish.IsChecked = [bool]$current.auto_replenish
+    Start-PilotRead
     Update-Switches -Now
-    $UI.SettingsSave.Content = if ($Mode -eq 'first') { $c.First } else { $c.Save }
-    [Windows.Automation.AutomationProperties]::SetName($UI.SettingsSave, [string]$UI.SettingsSave.Content)
-    $UI.SettingsCancel.Visibility = if ($Mode -eq 'first') { 'Collapsed' } else { 'Visible' }
-    $UI.SettingsSave.IsEnabled = $true
+    Set-SettingsBusy $false
     Set-SettingsFine $(if ($Mode -ne 'first' -and (Test-ServerRunning)) { $c.Running } else { $null })
     # The card takes Enter, and the words behind it step back. After a first setup the
     # finished dial fades and the gate rests until the Ready moment lights it.
@@ -612,6 +626,7 @@ function Show-Settings([string]$Mode) {
 }
 function Set-SettingsFine([AllowNull()][string]$Text) {
     $UI.SettingsFine.Text = [string]$Text
+    $UI.PilotFine.Text = [string]$Text
     $UI.SettingsFine.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
 }
 # Every switch and note from the current choices; -Now skips the slide (opening the card).
@@ -631,6 +646,7 @@ function Update-Switches([switch]$Now) {
     $UI.SwitchTimeNote.Text = if ($dev) { $c.TimeDev } elseif ($S.Chosen.Time) { $c.TimeOn -f $S.Settings.trial_days } else { $c.TimeOff }
     $UI.SwitchLanNote.Text = if ($dev) { $c.LanDev } elseif ($S.Chosen.Lan) { $c.LanOn } else { $c.LanOff }
     foreach ($box in $UI.SwitchLan, $UI.SwitchGm, $UI.SwitchTime, $UI.SwitchDev, $UI.MarketReplenish) { Set-Switch $box -Now:$Now }
+    Update-PilotRow -Now:$Now
 }
 # The player flipped a switch (mouse, keyboard or Narrator); Setup's own changes pass.
 function Use-SwitchChange($Box) {
@@ -641,7 +657,7 @@ function Use-SwitchChange($Box) {
     Update-Switches
 }
 # The thumb slides across and the track lights; at once with reduced motion.
-function Set-Switch($Box, [switch]$Now) {
+function Set-Switch($Box, [switch]$Now, [double]$Travel = $SwitchTravel) {
     [void]$Box.ApplyTemplate()
     $on = [bool]$Box.IsChecked
     $slide = $Box.Template.FindName('Slide', $Box)
@@ -649,28 +665,53 @@ function Set-Switch($Box, [switch]$Now) {
     $x = [Windows.Media.TranslateTransform]::XProperty
     $opacity = [Windows.UIElement]::OpacityProperty
     if ($Now) {
-        $slide.BeginAnimation($x, $null); $slide.X = $(if ($on) { $SwitchTravel } else { 0 })
+        $slide.BeginAnimation($x, $null); $slide.X = $(if ($on) { $Travel } else { 0 })
         $lit.BeginAnimation($opacity, $null); $lit.Opacity = $(if ($on) { 1 } else { 0 })
         return
     }
-    Set-Animated $slide $x $(if ($on) { $SwitchTravel } else { 0 }) 0.22
+    Set-Animated $slide $x $(if ($on) { $Travel } else { 0 }) 0.22
     Set-Animated $lit $opacity $(if ($on) { 1 } else { 0 }) 0.22
 }
+function Set-SettingsBusy([bool]$Busy) {
+    $S.SettingsBusy = $Busy
+    $UI.SettingsSave.IsEnabled = -not $Busy
+    $UI.SettingsCancel.IsEnabled = -not $Busy
+    $UI.UniverseChoices.IsEnabled = -not $Busy
+    $UI.PilotOptions.IsEnabled = -not $Busy
+    $UI.PilotBack.IsEnabled = -not $Busy
+    $UI.PilotSave.IsEnabled = -not $Busy
+    $UI.PilotCancel.IsEnabled = -not $Busy
+}
+function Finish-SettingsSave {
+    if ($S.PilotRequest) {
+        # The builder has finished. Retain the need for seeding even if the
+        # manager fails and the user saves the same market choice again.
+        $S.PendingSeed = $S.RunMarketSeed
+        Set-SettingsFine 'Saving bot settings...'
+        Start-PilotJob 'configure'
+        return
+    }
+    Set-SettingsBusy $false
+    Close-Settings -Saved
+}
 function Save-Settings {
-    if ($null -ne $S.SettingsWork) { return }
+    if ($null -ne $S.SettingsWork -or $S.SettingsBusy -or $S.SettingsPage -ne 'PilotChoicePage') { return }
+    if (-not (Confirm-PilotDraft)) { return }
     $want = @{ 'lan' = [bool]$UI.SwitchLan.IsChecked; 'dev-mode' = [bool]$UI.SwitchDev.IsChecked; 'game-time' = [bool]$UI.SwitchTime.IsChecked; 'first-login-game-master' = [bool]$S.Chosen.Gm }
     $want.seed = if ($UI.MarketEveryItem.IsChecked) { 'every-item' } else { 'npc' }
     $want['auto-replenish'] = [bool]$UI.MarketReplenish.IsChecked
     $current = $S.Settings
-    $S.RunMarketSeed = $S.SettingsMode -eq 'first' -or $want.seed -ne $current.seed
-    if ($want['lan'] -eq [bool]$current.lan -and $want['dev-mode'] -eq [bool]$current.dev_mode -and $want['game-time'] -eq [bool]$current.game_time -and $want['first-login-game-master'] -eq [bool]$current.first_login_game_master -and $want.seed -eq $current.seed -and $want['auto-replenish'] -eq [bool]$current.auto_replenish) { Close-Settings -Saved; return }
-    $UI.SettingsSave.IsEnabled = $false
+    $S.RunMarketSeed = $S.SettingsMode -eq 'first' -or $want.seed -ne $current.seed -or $S.PendingSeed
+    Set-SettingsBusy $true
+    if ($want['lan'] -eq [bool]$current.lan -and $want['dev-mode'] -eq [bool]$current.dev_mode -and $want['game-time'] -eq [bool]$current.game_time -and $want['first-login-game-master'] -eq [bool]$current.first_login_game_master -and $want.seed -eq $current.seed -and $want['auto-replenish'] -eq [bool]$current.auto_replenish) { Finish-SettingsSave; return }
     $S.SettingsSaving = [Diagnostics.Stopwatch]::StartNew()
     Start-SettingsWork 'save' $want
 }
 function Close-Settings([switch]$Saved) {
-    if ($null -ne $S.SettingsWork -and $S.SettingsAction -eq 'save') { return }
+    if ($S.SettingsBusy) { return }
     if ($S.SettingsMode -eq 'first' -and -not $Saved) { return }
+    if ($Saved) { $S.PendingSeed = $false }
+    Clear-PilotDraft
     $UI.Settings.Visibility = 'Collapsed'
     $UI.SettingsSave.IsDefault = $false; $UI.Primary.IsDefault = $true
     $UI.Copy.Visibility = 'Visible'
@@ -690,14 +731,15 @@ function Update-Settings {
         elseif ($S.SettingsWanted) { $S.SettingsWanted = $false; $UI.Fine.Text = $T.settings.NotRead; $UI.Fine.Visibility = 'Visible' }
         return
     }
-    $UI.SettingsSave.IsEnabled = $true
     if ($null -eq $result) {
+        $S.PilotRequest = $null
+        Set-SettingsBusy $false
         Set-SettingsFine $(if ([string]$w.Error -match 'loopback') { $T.settings.LoopbackOnly } else { $T.settings.NotSaved })
         return
     }
     $S.Settings = $result
     Write-SetupLog ("settings saved in {0:N0} ms: development mode {1}, game time {2}, first login game master {3}" -f $S.SettingsSaving.Elapsed.TotalMilliseconds, $result.dev_mode, $result.game_time, $result.first_login_game_master)
-    Close-Settings -Saved
+    Finish-SettingsSave
 }
 
 # ---------------------------------------------------------------- LAN
@@ -797,11 +839,19 @@ function New-SetupWindow {
         [Windows.Automation.AutomationProperties]::SetName($UI["Switch$($row[0])"], $row[1])
     }
     $UI.SwitchDevNote.Text = $c.DevNote
+    Initialize-PilotControls $w
     $UI.SettingsTimer = New-Object Windows.Threading.DispatcherTimer
     $UI.SettingsTimer.Interval = [TimeSpan]::FromMilliseconds(15)
     $UI.SettingsTimer.Add_Tick({
-        try { Update-Settings } catch { Write-SetupLog ("unexpected: " + ($_ | Out-String)); $S.SettingsWork = $null }
-        if ($null -eq $S.SettingsWork) { $UI.SettingsTimer.Stop() }
+        try { Update-Settings; Update-PilotJob }
+        catch {
+            Write-SetupLog 'Unexpected settings error.'
+            $S.SettingsWork = $null; $S.PilotRequest = $null
+            Stop-PilotJob
+            Set-SettingsBusy $false
+            Set-SettingsFine $T.settings.NotSaved
+        }
+        if ($null -eq $S.SettingsWork -and $null -eq $S.PilotJob) { $UI.SettingsTimer.Stop() }
     })
     $w
 }
@@ -897,15 +947,21 @@ if ($headless) {
 }
 
 $window = New-SetupWindow
-Connect-GateWindow -OnEscape { if ($UI.Settings.Visibility -eq 'Visible') { Close-Settings; $true } }
+Connect-GateWindow -OnEscape {
+    if ($S.SettingsPage -eq 'PilotPage') { Close-PilotPage; return $true }
+    if ($S.SettingsPage -eq 'PilotChoicePage') { Close-PilotChoice; return $true }
+    if ($UI.Settings.Visibility -eq 'Visible') { Close-Settings; return $true }
+}
 # Checked/Unchecked rather than Click: Narrator and keyboard toggles raise these too.
 foreach ($box in $UI.SwitchLan, $UI.SwitchGm, $UI.SwitchTime, $UI.SwitchDev, $UI.MarketReplenish) {
     $box.Add_Checked({ param($sender) Use-SwitchChange $sender })
     $box.Add_Unchecked({ param($sender) Use-SwitchChange $sender })
 }
-$UI.SettingsSave.Add_Click({ Save-Settings })
+$UI.SettingsSave.Add_Click({ Open-PilotChoice })
 $UI.SettingsCancel.Add_Click({ Close-Settings })
-$window.Add_Closed({ $timer.Stop(); $UI.SettingsTimer.Stop(); Stop-Ambience; Stop-AllWork })
+$window.Add_StateChanged({ Update-PilotPresence })
+$window.Add_Closing({ if ($S.PilotJob.Action -eq 'configure') { $_.Cancel = $true } })
+$window.Add_Closed({ $timer.Stop(); $UI.SettingsTimer.Stop(); Clear-PilotDraft; Stop-Ambience; Stop-AllWork })
 $window.Add_ContentRendered({
     $S.FirstFrameMs = ([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds
     Write-SetupLog ("first frame {0:N0} ms after the process started" -f $S.FirstFrameMs)

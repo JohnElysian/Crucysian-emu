@@ -6,6 +6,11 @@ pub mod destiny;
 pub mod partition;
 pub mod recharge;
 
+// Only for internal grid coordinates, generated ids and collision cache
+// keys. No game order ever comes from one of these tables. Membership
+// and contact order stay in the sorted sets and Destiny's Ordered boxes.
+type GridMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+
 use crucysian_domain::{SystemId, UnixMillis};
 use std::{
     cmp::Reverse,

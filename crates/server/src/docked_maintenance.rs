@@ -34,6 +34,11 @@ pub(crate) type ItemEvents = (
     Arc<crate::static_catalog::InventoryTypeCatalog>,
 );
 pub(crate) struct MaintenanceTask(tokio::task::JoinHandle<()>);
+impl MaintenanceTask {
+    pub(crate) fn spawn(job: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(job))
+    }
+}
 impl Drop for MaintenanceTask {
     fn drop(&mut self) {
         self.0.abort();
@@ -65,11 +70,11 @@ impl MaintenanceClock {
     }
     pub(crate) fn start(self: &Arc<Self>) -> MaintenanceTask {
         let clock = Arc::clone(self);
-        MaintenanceTask(tokio::spawn(async move {
+        MaintenanceTask::spawn(async move {
             if let Err(error) = clock.run().await {
                 eprintln!("maintenance clock stopped: {error:#}");
             }
-        }))
+        })
     }
     async fn run(&self) -> anyhow::Result<()> {
         loop {
@@ -208,7 +213,11 @@ impl MaintenanceClock {
                     .min(RESCAN)
                 }
             };
-            tokio::select! { _=changed => {}, _=tokio::time::sleep(delay) => {} }
+            #[cfg(feature = "day-test")]
+            let timer = crate::space::exercise::wait(delay);
+            #[cfg(not(feature = "day-test"))]
+            let timer = tokio::time::sleep(delay);
+            tokio::select! { _=changed => {}, _=timer => {} }
         }
     }
 }

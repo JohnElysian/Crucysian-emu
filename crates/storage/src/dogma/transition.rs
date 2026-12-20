@@ -175,22 +175,7 @@ pub fn begin_skill_transition(
         return Ok(None);
     }
     let evaluator = evaluator.ok_or(Error::Conflict(EVALUATOR_UNAVAILABLE))?;
-    let profile = characters::snapshot_in_transaction(tx, id(request.account_id)?, character)?;
-    if request
-        .expected_context_revision
-        .is_some_and(|r| r != profile.context_revision)
-    {
-        return Err(Error::Conflict("selected dogma context changed"));
-    }
-    let mut scoped = request;
-    scoped.expected_context_revision = Some(profile.context_revision);
-    let before = snapshot_with_skills_in_transaction(
-        tx,
-        scoped,
-        profile.context_revision,
-        MAX_ITEMS,
-        before,
-    )?;
+    let before = training_snapshot(tx, request, before)?;
     Ok(Some(SkillTransitionSeed { before, evaluator }))
 }
 /// Applies the evaluated transition before the same skill transaction commits.
@@ -204,15 +189,10 @@ pub fn finish_skill_transition(
     let Some(seed) = seed else {
         return Ok(());
     };
-    let mut scoped = request;
-    scoped.expected_context_revision = Some(seed.before.profile.context_revision);
-    let after = snapshot_with_skills_in_transaction(
-        tx,
-        scoped,
-        seed.before.profile.context_revision,
-        MAX_ITEMS,
-        after,
-    )?;
+    let after = training_snapshot(tx, request, after)?;
+    if after.profile.context_revision != seed.before.profile.context_revision {
+        return Err(Error::Conflict("skill transition context changed"));
+    }
     crate::mark("after snapshot");
     let mut plan = seed.evaluator.evaluate(&seed.before, &after)?;
     crate::mark("evaluate worlds");
@@ -344,6 +324,13 @@ pub fn finish_skill_transition(
         tx.prepare_cached("UPDATE dogma_passive_state SET active_count=?2,revision=revision+1 WHERE character_id=?1")?.execute(params![character,new_effects.len() as i64])?;
     }
     crate::fitting::take_offline(tx, ship, &plan.offline_modules)?;
+    // A suspended pilot has no selected stream to receive incremental Dogma
+    // frames. The effects above and all skill facts are durable. Cancellation
+    // attaches a new context with a full prime. A selected-only outbox row
+    // here would fence the cancellation itself until an impossible receipt.
+    if after.profile.delete_prepare_time.is_some_and(|time| time > 0) {
+        return Ok(());
+    }
     let revision: i64 = tx.prepare_cached("SELECT data_revision FROM character_runtime WHERE character_id=?1")?.query_row([character],
         |r| r.get(0),
     )?;
@@ -597,6 +584,11 @@ mod tests {
         assert!(first.skills.skills[0].skill_points > active.skills[0].skill_points);
         let charges = db.dogma_charge_snapshot(1, character, context)?;
         charges.require_matching_revision(&first.profile)?;
+        let (current, stored) = db.current_dogma_with_charges(later, Arc::clone(&rules), 64)?;
+        stored.require_matching_revision(&first.profile)?;
+        assert_eq!(current.skills.revision, first.skills.revision);
+        let stale = SkillRequest { expected_context_revision: Some(context + 1), ..later };
+        assert!(db.current_dogma_with_charges(stale, Arc::clone(&rules), 64).is_err());
         let reconnected = db.selection_dogma_snapshot(
             SkillRequest {
                 now_filetime: later.now_filetime + 100,
@@ -667,11 +659,24 @@ mod tests {
             .execute_development_command(issue, |_| Ok(()))
             .expect("ship issuance succeeds after the actual acknowledgement");
         assert_eq!(issued.receipt.new_items.len(), 1);
-        db.call(move |conn| {
-            conn.prepare_cached("UPDATE character_runtime SET data_revision=data_revision+1 WHERE character_id=?1")?.execute([id(character)?],
-            )?;
-            Ok(())
+        // Commit on the writer between the ship read and charge projection.
+        // The active reader must still see the original revision, while the
+        // next independent read must reject that revision as stale.
+        let prior = db.read_current_dogma(later, Arc::clone(&rules), 64, |tx, snapshot| {
+            db.call(move |conn| {
+                conn.prepare_cached("UPDATE character_runtime SET data_revision=data_revision+1 WHERE character_id=?1")?
+                    .execute([id(character)?])?;
+                Ok(())
+            })?;
+            let profile = crate::characters::snapshot_in_transaction(tx, 1, id(character)?)?;
+            let charges = charges::snapshot_with_profile(tx, profile)?;
+            charges.require_matching_revision(&snapshot.profile)?;
+            Ok(snapshot.profile)
         })?;
+        let (current, stored) = db.current_dogma_with_charges(later, Arc::clone(&rules), 64)?;
+        stored.require_matching_revision(&current.profile)?;
+        assert_eq!(current.profile.data_revision, prior.data_revision + 1);
+        assert!(stored.require_matching_revision(&prior).is_err());
         assert!(
             db.dogma_charge_snapshot(1, character, context)?
                 .require_matching_revision(&first.profile)

@@ -309,22 +309,15 @@ fn a_tractor_beam_brings_a_container_in_and_leaves_it_there() {
 
 #[test]
 fn a_salvaged_wreck_goes_and_what_it_held_stays_in_a_container() {
-    use crate::space::{loot::{Loot, Salvage}, loss::DebrisType};
-    use crucysian_storage::{space_cargo::{ContainerKind, LootedWreck, SpaceContainer}, space_salvage::SalvageOutcome};
+    use crate::space::loot::{Loot, Salvage};
+    use crucysian_storage::{space_cargo::{ContainerKind, SpaceContainer}, space_salvage::SalvageOutcome};
     let (mut task, sent, jobs) = pair(3_000.0);
     let mut catalog = NpcCatalog::default();
-    catalog.jetcan = DebrisType { type_id: 23, radius: 14.0 };
     catalog.salvage.insert(26468, Salvage { difficulty: 30.0, loot: Loot::certain(25588, 2) });
     task.npc_catalog = Arc::new(catalog);
     let here = task.park.ball(1001).unwrap().position;
-    let at = [here[0], here[1] + 3_000.0, here[2]];
-    let (ball, mut wreck) = wreck(2001, at);
-    let container = SpaceContainer {
-        item_id: 2001, type_id: 26468, kind: ContainerKind::Wreck, owner: 1, owner_corporation: 0, launcher: Some(1),
-        abandoned: false, emptied: false, created_sim: 0, expires_sim: i64::MAX,
-    };
-    (wreck.container, wreck.unopened) = (None, Some(Box::new(LootedWreck { container, position: at, loot: vec![(34, 5)] })));
-    task.insert_debris((ball, wreck)).unwrap();
+    let at = [here[0], here[1] + 2_000.0, here[2]];
+    task.insert_debris(wreck(2001, at)).unwrap();
     task.tick();
     locked(&mut task, 1001, 2001);
 
@@ -341,20 +334,26 @@ fn a_salvaged_wreck_goes_and_what_it_held_stays_in_a_container() {
     cycle(&mut task);
     assert!(task.combat.seats[&1001].cycles.is_empty(), "it stops by itself");
     let [job] = jobs.5.lock().unwrap().clone().try_into().unwrap();
-    assert_eq!((job.request.materials.as_slice(), job.request.wreck), ([(25588, 2)].as_slice(), None));
+    assert_eq!((job.request.materials.as_slice(), job.request.wreck), ([(25588, 2)].as_slice(), Some(2001)));
+    // A concurrent first open can only see the same durable item.
+    assert_eq!(task.reach(1001, [2001, 0])[0], Reach::InRange);
     // A second salvager is too late.
     assert_eq!(start(&mut task, FIRST, Some(2001)), Ok(()));
     cycle(&mut task);
     assert_eq!(jobs.5.lock().unwrap().len(), 1);
 
     sent.clear();
-    let outcome = SalvageOutcome::Salvaged { gained: Vec::new(), overloaded: false, can: None };
-    task.handle(Command::Salvaged { job: Box::new(job), done: Some(Box::new(Salvaged { outcome, inventory: Vec::new(), can: None })) });
     let left = crucysian_domain::ids::ITEMS.start + 77;
-    assert!(!task.debris.contains_key(&2001));
-    let can = &task.debris[&left];
-    assert_eq!(can.unopened.as_ref().unwrap().loot, [(34, 5)]);
-    assert!(can.slim.wreck.is_none() && task.loot_right(1, 0, left as u64) && !task.loot_right(2, 0, left as u64));
+    let row = SpaceContainer {
+        item_id: left as u64, type_id: 23, kind: ContainerKind::Jetcan, owner: 11, owner_corporation: 5, launcher: None,
+        abandoned: false, emptied: false, created_sim: task.now.0, expires_sim: i64::MAX,
+    };
+    let outcome = SalvageOutcome::Salvaged { gained: Vec::new(), overloaded: false, can: Some(row) };
+    let committed = Salvaged { outcome, inventory: Vec::new(), can: Some(can(row.item_id, at)) };
+    task.handle(Command::Salvaged { job: Box::new(job), done: Some(Box::new(committed)) });
+    assert_eq!(task.debris.keys().copied().collect::<Vec<_>>(), [left]);
+    assert_eq!(task.reach(1001, [2001, row.item_id]), [Reach::NotInSpace, Reach::InRange]);
+    assert!(task.debris[&left].slim.wreck.is_none() && task.loot_right(11, 5, row.item_id) && !task.loot_right(2, 0, row.item_id));
     let seen = sent.take(2);
     assert!(removed(&seen) == [2001] && seen.contains(&("AddBalls".to_string(), vec![left])), "{seen:?}");
     assert!(task.salvaged.is_empty());

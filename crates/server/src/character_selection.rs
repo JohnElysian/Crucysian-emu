@@ -10,7 +10,9 @@ use crate::{
     service_registry::{HandlerFuture, ServiceHandler},
 };
 use anyhow::{Context, Result, ensure};
-use crucysian_domain::character_names::character_name_policy_error;
+use crucysian_domain::{
+    character_names::character_name_policy_error, simulation_clock::SimulationClock, skills::SkillRules,
+};
 use crucysian_protocol::{Graph, Value, resolve_bytes, rpc::ServiceRequest};
 use crucysian_storage::{SelectionCharacter, Storage};
 use std::sync::Arc;
@@ -22,6 +24,7 @@ pub struct CharacterService {
     work: BlockingWork,
     strings: Arc<[Vec<u8>]>,
     biomass_delay_seconds: u64,
+    training: Option<(Arc<SkillRules>, Arc<SimulationClock>)>,
 }
 /// Backward-compatible name for existing registry compositions.
 pub type CharacterSelectionHandler = CharacterService;
@@ -50,7 +53,12 @@ impl CharacterService {
             work,
             strings,
             biomass_delay_seconds: DEFAULT_BIOMASS_DELAY_SECONDS,
+            training: None,
         })
+    }
+    pub(crate) fn with_training(mut self, rules: Arc<SkillRules>, clock: Arc<SimulationClock>) -> Self {
+        self.training = Some((rules, clock));
+        self
     }
     /// A development server shortens the wait so termination can be exercised.
     pub fn with_biomass_delay(mut self, seconds: u64) -> Self {
@@ -152,6 +160,7 @@ impl ServiceHandler for CharacterService {
                     let account = session.account().id;
                     let now = crucysian_domain::clock::filetime_now()?;
                     let delay = self.biomass_delay_seconds.saturating_mul(FILETIME_PER_SECOND);
+                    let training = self.training.clone();
                     let method = method.to_vec();
                     self.work
                         .submit(move || -> Result<Arc<Graph>> {
@@ -169,7 +178,11 @@ impl ServiceHandler for CharacterService {
                                     none_result()
                                 }
                                 _ => {
-                                    storage.terminate_character(account, character, now)?;
+                                    let training = match training {
+                                        Some((rules, clock)) => Some((rules, clock.now()?)),
+                                        None => None,
+                                    };
+                                    storage.terminate_character(account, character, now, training)?;
                                     none_result()
                                 }
                             })

@@ -11,6 +11,8 @@ use tokio::sync::Semaphore;
 
 const READER_COUNT: usize = 12;
 const CACHE_LIMIT: usize = 256;
+const BOOK_LIMIT: usize = 2_048;
+const BOOK_ROW_LIMIT: usize = 65_536;
 const SEEDED_DURATION: u32 = 3650;
 const STATION_RANGE: i32 = -1;
 const REGION_RANGE: i32 = 32_767;
@@ -19,7 +21,7 @@ const REGION_RANGE: i32 = 32_767;
 pub struct MarketRuntime {
     readers: Arc<Mutex<Vec<Connection>>>,
     available: Arc<Semaphore>,
-    books: Arc<Mutex<HashMap<(u32,u32),Arc<OrderBookResponse>>>>,
+    books: Arc<Mutex<BookCache>>,
     summaries: Arc<Mutex<HashMap<Scope,Summary>>>,
     pub manifest: Arc<MarketManifest>,
 }
@@ -29,6 +31,116 @@ pub enum Scope { Region(u32), System(u32), Station(u64) }
 struct Summary {
     revision: u64,
     rows: Arc<Vec<SummaryRow>>,
+}
+
+type BookKey = (u32, u32);
+
+struct CachedBook {
+    book: Arc<OrderBookResponse>,
+    older: Option<BookKey>,
+    newer: Option<BookKey>,
+}
+
+// A sweep visits many quiet types between trades. Link the entries in order
+// of use so a cold miss never needs to scan the cache for a victim.
+struct BookCache {
+    entries: HashMap<BookKey, CachedBook>,
+    oldest: Option<BookKey>,
+    newest: Option<BookKey>,
+    rows: usize,
+    max_books: usize,
+    max_rows: usize,
+}
+
+impl BookCache {
+    fn new(max_books: usize, max_rows: usize) -> Self {
+        assert!(max_books > 0);
+        Self {
+            entries: HashMap::new(),
+            oldest: None,
+            newest: None,
+            rows: 0,
+            max_books,
+            max_rows,
+        }
+    }
+
+    fn get(&mut self, key: BookKey, revision: u64) -> Option<Arc<OrderBookResponse>> {
+        let entry = self.entries.get(&key)?;
+        if entry.book.book_revision != revision {
+            return None;
+        }
+        let book = Arc::clone(&entry.book);
+        if entry.newer.is_some() {
+            self.unlink(key);
+            self.promote(key);
+        }
+        Some(book)
+    }
+
+    fn unlink(&mut self, key: BookKey) {
+        let &CachedBook { older, newer, .. } = &self.entries[&key];
+        if let Some(before) = older {
+            self.entries.get_mut(&before).unwrap().newer = newer;
+        } else {
+            self.oldest = newer;
+        }
+        if let Some(after) = newer {
+            self.entries.get_mut(&after).unwrap().older = older;
+        } else {
+            self.newest = older;
+        }
+    }
+
+    fn promote(&mut self, key: BookKey) {
+        if let Some(last) = self.newest {
+            self.entries.get_mut(&last).unwrap().newer = Some(key);
+        } else {
+            self.oldest = Some(key);
+        }
+        let entry = self.entries.get_mut(&key).unwrap();
+        entry.older = self.newest;
+        entry.newer = None;
+        self.newest = Some(key);
+    }
+
+    fn evict(&mut self, key: BookKey) -> Arc<OrderBookResponse> {
+        self.unlink(key);
+        let book = self.entries.remove(&key).unwrap().book;
+        self.rows -= book.sells.len() + book.buys.len();
+        book
+    }
+
+    // The caller drops retired rows after releasing the shared lock.
+    fn publish(&mut self, book: &Arc<OrderBookResponse>) -> Vec<Arc<OrderBookResponse>> {
+        let key = (book.region_id, book.type_id);
+        let mut retired = Vec::new();
+        if let Some(current) = self.entries.get(&key) {
+            // Another reader can finish first with a newer SQLite snapshot.
+            if current.book.book_revision >= book.book_revision {
+                return retired;
+            }
+            retired.push(self.evict(key));
+        }
+        let rows = book.sells.len() + book.buys.len();
+        if rows > self.max_rows {
+            return retired;
+        }
+        while self.entries.len() >= self.max_books || self.rows + rows > self.max_rows {
+            retired.push(self.evict(self.oldest.unwrap()));
+        }
+        self.rows += rows;
+        self.entries.insert(
+            key,
+            CachedBook {
+                book: Arc::clone(book),
+                older: None,
+                newer: None,
+            },
+        );
+        self.promote(key);
+        retired
+    }
 }
 
 impl MarketRuntime {
@@ -48,7 +160,7 @@ impl MarketRuntime {
             Ok(Self {
                 readers: Arc::new(Mutex::new(readers)),
                 available: Arc::new(Semaphore::new(READER_COUNT)),
-                books: Arc::new(Mutex::new(HashMap::new())),
+                books: Arc::new(Mutex::new(BookCache::new(BOOK_LIMIT, BOOK_ROW_LIMIT))),
                 summaries: Arc::new(Mutex::new(HashMap::new())),
                 manifest: Arc::new(serde_json::from_str(&manifest)?),
             })
@@ -77,22 +189,7 @@ impl MarketRuntime {
 
     pub async fn get_order_book(&self, region: u32, type_id: u32) -> Result<Arc<OrderBookResponse>> {
         let cache = Arc::clone(&self.books);
-        self.query(move |db| {
-            let rev = db.prepare_cached("SELECT revision FROM market_book_revision WHERE region_id=?1 AND type_id=?2")?
-                .query_row((region,type_id), |r| r.get::<_,u64>(0)).optional()?.unwrap_or(0);
-            let key = (region,type_id);
-            if let Some(book) = cache.lock().unwrap_or_else(|e|e.into_inner())
-                .get(&key).filter(|book|book.book_revision==rev).cloned() {
-                return Ok(book);
-            }
-            let book = Arc::new(OrderBookResponse {
-                region_id: region, type_id, sells: side(db,region,type_id,false)?,
-                buys: side(db,region,type_id,true)?, cached_at: now_rfc3339(), book_revision: rev,
-            });
-            let mut lock = cache.lock().unwrap_or_else(|e|e.into_inner());
-            insert_bounded(&mut lock, key, Arc::clone(&book));
-            Ok(book)
-        }).await
+        self.query(move |tx| order_book(tx, &cache, region, type_id)).await
     }
 
     pub async fn get_summary(&self, scope: Scope) -> Result<Arc<Vec<SummaryRow>>> {
@@ -126,6 +223,39 @@ impl MarketRuntime {
     pub async fn get_owner_orders(&self, owner: u64, is_corp: bool) -> Result<Vec<OwnerOrderRow>> {
         self.query(move |db| owner_orders(db, owner, is_corp)).await
     }
+}
+
+fn order_book(
+    tx: &Transaction<'_>,
+    cache: &Mutex<BookCache>,
+    region: u32,
+    type_id: u32,
+) -> Result<Arc<OrderBookResponse>> {
+    // Revalidate even an empty book in the same snapshot as both sides.
+    // Untouched books have no revision row yet.
+    let revision = tx
+        .prepare_cached("SELECT revision FROM market_book_revision WHERE region_id=?1 AND type_id=?2")?
+        .query_row((region, type_id), |r| r.get::<_, u64>(0))
+        .optional()?
+        .unwrap_or(0);
+    if let Some(book) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get((region, type_id), revision)
+    {
+        return Ok(book);
+    }
+    let book = Arc::new(OrderBookResponse {
+        region_id: region,
+        type_id,
+        sells: side(tx, region, type_id, false)?,
+        buys: side(tx, region, type_id, true)?,
+        cached_at: now_rfc3339(),
+        book_revision: revision,
+    });
+    let retired = cache.lock().unwrap_or_else(|e| e.into_inner()).publish(&book);
+    drop(retired);
+    Ok(book)
 }
 
 fn insert_bounded<K: Copy + Eq + std::hash::Hash,V>(entries: &mut HashMap<K,V>, key: K, value: V) {
@@ -238,4 +368,134 @@ fn owner_orders(db: &Connection, owner_id: u64, is_corp: bool) -> Result<Vec<Own
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty(type_id: u32) -> Arc<OrderBookResponse> {
+        Arc::new(OrderBookResponse {
+            region_id: 1,
+            type_id,
+            sells: vec![],
+            buys: vec![],
+            cached_at: String::new(),
+            book_revision: 0,
+        })
+    }
+
+    fn market() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(market_common::SCHEMA_SQL)?;
+        db.execute_batch(market_common::crucible::SEED_SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO seed_stock VALUES
+                (101,11,3,1,34,12,5,5,1,'2026-01-01T00:00:00Z'),
+                (102,11,3,1,34,14,9,9,1,'2026-01-01T00:00:00Z'),
+                (201,22,4,2,34,20,6,6,1,'2026-01-01T00:00:00Z');
+             INSERT INTO seed_buy_orders VALUES
+                (102,11,3,1,34,8,7,7,1,'2026-01-01T00:00:00Z');",
+        )?;
+        Ok(db)
+    }
+
+    fn read(
+        db: &Connection,
+        cache: &Mutex<BookCache>,
+        region: u32,
+        ty: u32,
+    ) -> Result<Arc<OrderBookResponse>> {
+        order_book(&db.unchecked_transaction()?, cache, region, ty)
+    }
+
+    #[test]
+    fn hot_book_survives_a_sweep_even_when_every_book_is_empty() {
+        let mut cache = BookCache::new(3, 0);
+        for ty in 1..=3 {
+            drop(cache.publish(&empty(ty)));
+        }
+        for ty in 4..=100 {
+            assert!(cache.get((1, 2), 0).is_some());
+            drop(cache.publish(&empty(ty)));
+        }
+        assert!(cache.get((1, 98), 0).is_none());
+        assert!(cache.get((1, 99), 0).is_some());
+        assert!(cache.get((1, 100), 0).is_some());
+        assert!(cache.get((1, 2), 0).is_some());
+        assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[test]
+    fn both_sides_count_toward_capacity_and_oversized_books_still_return_in_full() -> Result<()> {
+        let db = market()?;
+        let cache = Mutex::new(BookCache::new(8, 2));
+        let small = read(&db, &cache, 2, 34)?;
+        let large = read(&db, &cache, 1, 34)?;
+        assert_eq!((large.sells.len(), large.buys.len()), (2, 1));
+        assert!(!Arc::ptr_eq(&large, &read(&db, &cache, 1, 34)?));
+        assert!(Arc::ptr_eq(&small, &read(&db, &cache, 2, 34)?));
+
+        let cache = Mutex::new(BookCache::new(8, 3));
+        // The first eviction frees no rows, so the second oldest must go too.
+        let empty = read(&db, &cache, 1, 35)?;
+        let small = read(&db, &cache, 2, 34)?;
+        let large = read(&db, &cache, 1, 34)?;
+        assert!(Arc::ptr_eq(&large, &read(&db, &cache, 1, 34)?));
+        assert!(!Arc::ptr_eq(&empty, &read(&db, &cache, 1, 35)?));
+        assert!(!Arc::ptr_eq(&small, &read(&db, &cache, 2, 34)?));
+        Ok(())
+    }
+
+    #[test]
+    fn revision_checks_isolate_regions_and_prevent_late_snapshot_replacement() -> Result<()> {
+        let mut db = market()?;
+        let cache = Mutex::new(BookCache::new(4, 8));
+        let other = read(&db, &cache, 2, 34)?;
+        let initial = read(&db, &cache, 1, 34)?;
+        assert_eq!(initial.book_revision, 0);
+        assert_eq!((initial.sells[0].price, other.sells[0].price), (12., 20.));
+        let empty = read(&db, &cache, 1, 35)?;
+        assert!(empty.sells.is_empty() && empty.buys.is_empty());
+        assert!(Arc::ptr_eq(&empty, &read(&db, &cache, 1, 35)?));
+
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "UPDATE seed_stock SET quantity=2 WHERE station_id=101;
+             UPDATE seed_buy_orders SET quantity=0 WHERE station_id=102;
+             INSERT INTO market_orders(owner_id,station_id,solar_system_id,constellation_id,region_id,
+                 type_id,price,vol_entered,vol_remaining,bid,issued_at,updated_at)
+             VALUES (42,102,11,3,1,34,10,3,3,0,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z'),
+                    (42,101,11,3,1,35,11,7,7,1,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');",
+        )?;
+        for ty in [34, 35] {
+            market_common::rebuild_crucible_book(&tx, 1, ty, "2026-01-02T00:00:00Z")?;
+        }
+        tx.commit()?;
+        let current = read(&db, &cache, 1, 34)?;
+        assert_eq!(current.book_revision, 1);
+        assert_eq!((current.sells.len(), current.buys.len()), (3, 0));
+        assert_eq!(current.sells[0].source, "player");
+        assert_eq!(current.sells[1].vol_remaining, 2);
+        assert_eq!(read(&db, &cache, 1, 35)?.buys[0].vol_remaining, 7);
+        // A reader from revision zero finishes after the new book was published.
+        drop(cache.lock().unwrap().publish(&initial));
+        assert!(Arc::ptr_eq(&current, &read(&db, &cache, 1, 34)?));
+        assert!(Arc::ptr_eq(&other, &read(&db, &cache, 2, 34)?));
+        assert_eq!(initial.sells[0].vol_remaining, 5);
+        assert_eq!(summary(&db, Scope::Station(101))?[0].total_ask_quantity, 2);
+        assert_eq!(summary(&db, Scope::System(11))?[0].total_ask_quantity, 14);
+        let regional = summary(&db, Scope::Region(1))?;
+        assert_eq!(regional.iter().find(|r| r.type_id == 34).unwrap().total_ask_quantity, 14);
+
+        let tx = db.transaction()?;
+        tx.execute("UPDATE market_orders SET state='cancelled' WHERE type_id=35", [])?;
+        market_common::rebuild_crucible_book(&tx, 1, 35, "2026-01-03T00:00:00Z")?;
+        tx.commit()?;
+        let cleared = read(&db, &cache, 1, 35)?;
+        assert_eq!(cleared.book_revision, 2);
+        assert!(cleared.sells.is_empty() && cleared.buys.is_empty());
+        assert!(Arc::ptr_eq(&current, &read(&db, &cache, 1, 34)?));
+        Ok(())
+    }
 }

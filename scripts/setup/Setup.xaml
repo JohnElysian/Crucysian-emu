@@ -55,12 +55,13 @@
          motion), so the switch shows its state from the first frame either way. -->
     <Style x:Key="SwitchRow" TargetType="CheckBox">
       <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Padding" Value="20,14,18,14"/>
       <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Foreground" Value="#F3F7FB"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="CheckBox">
-            <Border x:Name="Row" Background="Transparent" Padding="20,14,18,14">
+            <Border x:Name="Row" Background="Transparent" Padding="{TemplateBinding Padding}">
               <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <ContentPresenter x:Name="Words" VerticalAlignment="Center" Margin="0,0,22,0"/>
@@ -78,6 +79,7 @@
               </Grid>
             </Border>
             <ControlTemplate.Triggers>
+              <Trigger Property="HasContent" Value="False"><Setter TargetName="Words" Property="Margin" Value="0"/></Trigger>
               <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#08FFFFFF"/></Trigger>
               <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="Opacity" Value="1"/></Trigger>
               <Trigger Property="IsEnabled" Value="False">
@@ -205,11 +207,13 @@
 
       <!-- "Your universe": how it runs. Shown once the universe is made, and from "You're all set". -->
       <Grid x:Name="Settings" Visibility="Collapsed" Background="#B3020306">
-        <Border Width="718" Margin="24" Padding="24,24,24,22" CornerRadius="20" Background="#E60B121B" BorderBrush="#24FFFFFF" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
-          <StackPanel>
+        <Border Width="718" Margin="24" CornerRadius="20" Background="#E60B121B" BorderBrush="#24FFFFFF" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+          <Grid ClipToBounds="True">
+          <StackPanel x:Name="UniversePage" Margin="24,22" VerticalAlignment="Center">
+            <StackPanel.RenderTransform><TranslateTransform/></StackPanel.RenderTransform>
             <TextBlock x:Name="SettingsTitle" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="26" FontWeight="Light" Foreground="#F3F7FB" HorizontalAlignment="Center"/>
-            <TextBlock x:Name="SettingsLine" FontSize="14.5" Foreground="#93A3B3" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,20"/>
-            <Grid>
+            <TextBlock x:Name="SettingsLine" FontSize="14.5" Foreground="#93A3B3" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,16"/>
+            <Grid x:Name="UniverseChoices">
               <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
               <Border CornerRadius="14" Background="#0CFFFFFF" BorderBrush="#1AFFFFFF" BorderThickness="1" VerticalAlignment="Top">
                 <StackPanel>
@@ -249,12 +253,348 @@
               </Border>
               </StackPanel>
             </Grid>
-            <TextBlock x:Name="SettingsFine" FontSize="13" Foreground="#93A3B3" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,16,0,0" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,24,0,0">
+            <TextBlock x:Name="SettingsFine" FontSize="13" Foreground="#93A3B3" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,16,0,0">
               <Button x:Name="SettingsSave" Style="{StaticResource PillPrimary}" MinWidth="170" Margin="6,0"/>
               <Button x:Name="SettingsCancel" Style="{StaticResource PillSecondary}" MinWidth="150" Margin="6,0" Visibility="Collapsed"/>
             </StackPanel>
           </StackPanel>
+          <!-- The opt-in follows the emulator choices. This and the detail page
+               remain collapsed in the LAN client's copy of the shared window. -->
+          <Grid x:Name="PilotChoicePage" Visibility="Collapsed" VerticalAlignment="Center" Height="512" Margin="24,20">
+            <Grid.RenderTransform><TranslateTransform/></Grid.RenderTransform>
+            <Grid.Resources>
+              <!-- The hull and its exhaust share a centreline. The engine can
+                   light independently while the formation moves into position. -->
+              <DrawingImage x:Key="PilotHull">
+                <DrawingImage.Drawing>
+                  <DrawingGroup>
+                    <GeometryDrawing Brush="#304B68" Geometry="M0,0 L14,53 38,85 12,75 8,83 -8,83 -12,75 -38,85 -14,53Z"/>
+                    <GeometryDrawing Brush="#EEFEFF" Geometry="M0,0 L-1,49 -10,71 -14,53Z"/>
+                    <GeometryDrawing Brush="#94ADDF" Geometry="M0,0 L14,53 10,71 1,49Z"/>
+                    <GeometryDrawing Brush="#83B4D9" Geometry="M-14,53 L-11,69 -38,85Z"/>
+                    <GeometryDrawing Brush="#DDFAFF" Geometry="M14,53 L11,69 38,85Z"/>
+                    <GeometryDrawing Brush="#B8F4FF" Geometry="M-14,53 L-20,65 -38,85Z"/>
+                    <GeometryDrawing Brush="#B3A4FF" Geometry="M14,53 L20,65 38,85Z"/>
+                    <GeometryDrawing Brush="#11273B" Geometry="M0,22 L7,55 0,77 -7,55Z"/>
+                    <GeometryDrawing Brush="#91E2FF" Geometry="M0,25 L3,47 -3,47Z"/>
+                    <GeometryDrawing Brush="#FCE3AA" Geometry="M-14,56 L-20,65 -16,63Z M14,56 L20,65 16,63Z"/>
+                  </DrawingGroup>
+                </DrawingImage.Drawing>
+              </DrawingImage>
+              <DrawingImage x:Key="PilotEngines">
+                <DrawingImage.Drawing>
+                  <DrawingGroup>
+                    <GeometryDrawing Geometry="M-34,24 A34,23 0 1 0 34,24 A34,23 0 1 0 -34,24">
+                      <GeometryDrawing.Brush>
+                        <RadialGradientBrush>
+                          <GradientStop Color="#F7EAFFFF" Offset="0"/><GradientStop Color="#B736D5FF" Offset=".29"/>
+                          <GradientStop Color="#605F6FFF" Offset=".58"/><GradientStop Color="#004465FF" Offset="1"/>
+                        </RadialGradientBrush>
+                      </GeometryDrawing.Brush>
+                    </GeometryDrawing>
+                    <GeometryDrawing Geometry="M-10,17 L-6,101 -1,17Z M1,17 L6,101 10,17Z">
+                      <GeometryDrawing.Brush>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                          <GradientStop Color="#FFFFFF" Offset="0"/><GradientStop Color="#AAFAFF" Offset=".17"/>
+                          <GradientStop Color="#AE39DAFF" Offset=".43"/><GradientStop Color="#004769FB" Offset="1"/>
+                        </LinearGradientBrush>
+                      </GeometryDrawing.Brush>
+                    </GeometryDrawing>
+                    <GeometryDrawing Brush="#E5FFFF" Geometry="M-10,16 H-2 V20 H-10Z M2,16 H10 V20 H2Z M-26,19 L0,18 26,19 0,20Z"/>
+                  </DrawingGroup>
+                </DrawingImage.Drawing>
+              </DrawingImage>
+              <RadialGradientBrush x:Key="PilotViolet">
+                <GradientStop Color="#AC9252FF" Offset="0"/><GradientStop Color="#5A5832E0" Offset=".46"/><GradientStop Color="#001F2676" Offset="1"/>
+              </RadialGradientBrush>
+              <RadialGradientBrush x:Key="PilotAzure">
+                <GradientStop Color="#A25CEFFF" Offset="0"/><GradientStop Color="#404F90FF" Offset=".52"/><GradientStop Color="#00214DDA" Offset="1"/>
+              </RadialGradientBrush>
+              <LinearGradientBrush x:Key="PilotRibbon" StartPoint="0,0" EndPoint="1,0">
+                <GradientStop Color="#004A81E9" Offset="0"/><GradientStop Color="#C6895AFF" Offset=".16"/>
+                <GradientStop Color="#DA8ACFFF" Offset=".38"/><GradientStop Color="#EFFCFF" Offset=".5"/>
+                <GradientStop Color="#C87DEAFF" Offset=".71"/><GradientStop Color="#AD637EFF" Offset=".88"/><GradientStop Color="#003771FF" Offset="1"/>
+              </LinearGradientBrush>
+              <Style x:Key="PilotToggle" TargetType="CheckBox">
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                <Setter Property="Template">
+                  <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                      <Grid x:Name="Track" Width="116" Height="54" Background="Transparent">
+                        <Border x:Name="Ring" CornerRadius="32" BorderBrush="#E0ECFF" BorderThickness="1.5" Margin="-5" Opacity="0"/>
+                        <Border CornerRadius="27" Background="#253145" BorderBrush="#5D7088" BorderThickness="1"/>
+                        <Grid x:Name="Lit" Opacity="0">
+                          <Border CornerRadius="27" BorderBrush="#DEC7FF" BorderThickness="1">
+                            <Border.Background>
+                              <LinearGradientBrush StartPoint="0,.9" EndPoint="1,.2">
+                                <GradientStop Color="#5533DA" Offset="0"/><GradientStop Color="#9547FF" Offset=".49"/>
+                                <GradientStop Color="#B063FF" Offset=".72"/><GradientStop Color="#67C8FF" Offset="1"/>
+                              </LinearGradientBrush>
+                            </Border.Background>
+                            <Border.Effect><DropShadowEffect Color="#925AFF" BlurRadius="24" ShadowDepth="0" Opacity=".86"/></Border.Effect>
+                          </Border>
+                          <Canvas Width="116" Height="54" IsHitTestVisible="False">
+                            <Path Data="M6,35 Q32,42 70,18 M15,44 C27,42 41,43 65,30" Stroke="#778BD6FF" StrokeThickness=".8"/>
+                            <Path Fill="#FFFFFF" Data="M27,20 L28.5,26 33,27 28.5,28 27,34 25.6,28 21,27 25.6,26Z M43,7 L44,11 47,12 44,13 43,17 42,13 39,12 42,11Z M49,30 L50,34 54,35 50,36 49,40 48,36 44,35 48,34Z"/>
+                            <Path Stroke="#FEF7FF" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeThickness="1.6" Data="M14,24 h.1 M18,36 h.1 M21,13 h.1 M29,39 h.1 M33,17 h.1 M39,31 h.1 M42,43 h.1 M52,23 h.1 M60,15 h.1 M59,40 h.1"/>
+                          </Canvas>
+                        </Grid>
+                        <Grid Width="46" Height="46" HorizontalAlignment="Left" Margin="4,0,0,0">
+                          <Grid.RenderTransform><TranslateTransform x:Name="Slide"/></Grid.RenderTransform>
+                          <Ellipse Fill="#FFFFFF">
+                            <Ellipse.Effect><DropShadowEffect BlurRadius="8" ShadowDepth="1.5" Direction="270" Color="#211046" Opacity=".45"/></Ellipse.Effect>
+                          </Ellipse>
+                          <Path x:Name="Orbit" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,2,2"
+                                Data="M13,8 C10,4 8,1 5.8,1 C-1,1 -1,15 5.8,15 C9.3,15 11.7,9.7 13,8 C15.7,4.5 17.8,1 20.4,1 C27,1 27,15 20.4,15 C17.6,15 15.4,11 13,8Z"
+                                Stroke="#7C46F3" StrokeLineJoin="Round" StrokeThickness="3" Opacity=".22"/>
+                        </Grid>
+                      </Grid>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True"><Setter TargetName="Orbit" Property="Opacity" Value="1"/></Trigger>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Ring" Property="Opacity" Value=".4"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="Opacity" Value="1"/></Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Track" Property="Opacity" Value=".46"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Setter.Value>
+                </Setter>
+              </Style>
+              <!-- One finite reveal. Its last frame is the ordinary enabled art,
+                   so removing it at any point leaves a complete picture. -->
+              <Storyboard x:Key="PilotIgnition" Duration="0:0:1.36" FillBehavior="Stop">
+                <DoubleAnimation Storyboard.TargetName="PilotSky" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.56"/>
+                <DoubleAnimation Storyboard.TargetName="PilotOrbits" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.64"/>
+                <DoubleAnimation Storyboard.TargetName="PilotSwitchAura" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.28"/>
+                <DoubleAnimation Storyboard.TargetName="PilotLaunchDust" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)" From="-74" To="107" Duration="0:0:0.78"/>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotLaunchDust" Storyboard.TargetProperty="Opacity">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="0"/><LinearDoubleKeyFrame KeyTime="0:0:0.14" Value="1"/>
+                  <LinearDoubleKeyFrame KeyTime="0:0:0.42" Value=".9"/><LinearDoubleKeyFrame KeyTime="0:0:0.8" Value="0"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimation Storyboard.TargetName="PilotWave" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" From=".11" To="1.42" Duration="0:0:1.18"/>
+                <DoubleAnimation Storyboard.TargetName="PilotWave" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" From=".065" To="1.35" Duration="0:0:1.18"/>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotWave" Storyboard.TargetProperty="Opacity">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="0"/><LinearDoubleKeyFrame KeyTime="0:0:0.27" Value=".66"/>
+                  <LinearDoubleKeyFrame KeyTime="0:0:0.57" Value=".92"/><LinearDoubleKeyFrame KeyTime="0:0:1.18" Value="0"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotCorona" Storyboard.TargetProperty="Opacity">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="0"/><LinearDoubleKeyFrame KeyTime="0:0:0.24" Value="0"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:0.61" Value="1" KeySpline=".15,0 .25,1"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:1.28" Value="0" KeySpline=".4,0 .3,1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimation Storyboard.TargetName="PilotCorona" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" From=".31" To="1.47" Duration="0:0:1.29"/>
+                <DoubleAnimation Storyboard.TargetName="PilotCorona" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" From=".31" To="1.47" Duration="0:0:1.29"/>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotFleet" Storyboard.TargetProperty="Opacity">
+                  <LinearDoubleKeyFrame KeyTime="0" Value=".54"/><LinearDoubleKeyFrame KeyTime="0:0:0.26" Value=".54"/>
+                  <LinearDoubleKeyFrame KeyTime="0:0:0.72" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotLeader" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="17"/><LinearDoubleKeyFrame KeyTime="0:0:0.18" Value="17"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:0.77" Value="-2" KeySpline=".36,0 .16,1"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:1.28" Value="0" KeySpline=".3,0 .2,1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotPort" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="-17"/><LinearDoubleKeyFrame KeyTime="0:0:0.26" Value="-17"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:1.03" Value="0" KeySpline=".32,0 .12,1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotPort" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="16"/><LinearDoubleKeyFrame KeyTime="0:0:0.26" Value="16"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:1.03" Value="0" KeySpline=".32,0 .12,1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotStarboard" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="17"/><LinearDoubleKeyFrame KeyTime="0:0:0.35" Value="17"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:1.16" Value="0" KeySpline=".32,0 .12,1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotStarboard" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="16"/><LinearDoubleKeyFrame KeyTime="0:0:0.35" Value="16"/>
+                  <SplineDoubleKeyFrame KeyTime="0:0:1.16" Value="0" KeySpline=".32,0 .12,1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotCore" Storyboard.TargetProperty="Opacity">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="0"/><LinearDoubleKeyFrame KeyTime="0:0:0.18" Value="0"/>
+                  <LinearDoubleKeyFrame KeyTime="0:0:0.39" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotPortBurn" Storyboard.TargetProperty="Opacity">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="0"/><LinearDoubleKeyFrame KeyTime="0:0:0.29" Value="0"/>
+                  <LinearDoubleKeyFrame KeyTime="0:0:0.52" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimationUsingKeyFrames Storyboard.TargetName="PilotStarboardBurn" Storyboard.TargetProperty="Opacity">
+                  <LinearDoubleKeyFrame KeyTime="0" Value="0"/><LinearDoubleKeyFrame KeyTime="0:0:0.42" Value="0"/>
+                  <LinearDoubleKeyFrame KeyTime="0:0:0.68" Value="1"/>
+                </DoubleAnimationUsingKeyFrames>
+                <DoubleAnimation Storyboard.TargetName="PilotChange" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.42"/>
+              </Storyboard>
+            </Grid.Resources>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="175"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+              <RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="58"/>
+            </Grid.RowDefinitions>
+            <!-- Art fills the card, with no hit targets over the controls. -->
+            <Grid Grid.RowSpan="6" Width="716" Height="552" Margin="-24,-20" IsHitTestVisible="False">
+              <Grid.Clip><RectangleGeometry Rect="0,0,716,552" RadiusX="19" RadiusY="19"/></Grid.Clip>
+              <Canvas x:Name="PilotSky" Opacity="0" Width="716" Height="552">
+                <Rectangle Width="716" Height="552">
+                  <Rectangle.Fill>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint=".72,1">
+                      <GradientStop Color="#151134" Offset="0"/><GradientStop Color="#09162F" Offset=".41"/>
+                      <GradientStop Color="#101328" Offset=".67"/><GradientStop Color="#0D1022" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Rectangle.Fill>
+                </Rectangle>
+                <Ellipse Canvas.Left="-316" Canvas.Top="-48" Width="782" Height="519" Fill="{StaticResource PilotViolet}" Opacity=".7"/>
+                <Ellipse Canvas.Left="383" Canvas.Top="-242" Width="578" Height="646" Fill="{StaticResource PilotAzure}" Opacity=".72"/>
+                <Ellipse Canvas.Left="480" Canvas.Top="130" Width="520" Height="592" Fill="{StaticResource PilotViolet}" Opacity=".8"/>
+                <Ellipse Canvas.Left="-360" Canvas.Top="254" Width="860" Height="613" Fill="{StaticResource PilotAzure}" Opacity=".48"/>
+                <Ellipse Canvas.Left="43" Canvas.Top="-64" Width="630" Height="327" Fill="{StaticResource PilotAzure}" Opacity=".69"/>
+                <Ellipse Canvas.Left="130" Canvas.Top="207" Width="456" Height="224" Fill="{StaticResource PilotViolet}" Opacity=".38"/>
+                <!-- Peripheral ribbons leave a quiet centre for text. -->
+                <Path Data="M-10,45 C110,120 22,244 176,345 C51,296 63,202 -10,169Z M-15,158 C84,172 25,320 236,348 C66,340 34,276 -15,258Z" Fill="#357C55FA"/>
+                <Path Data="M728,201 C648,239 675,341 551,379 C709,359 702,253 728,269Z M504,346 C645,353 633,183 728,171 C666,217 658,354 504,346Z" Fill="#318957FF"/>
+                <Path Data="M-20,53 C96,94 37,253 190,337 M-20,117 C78,148 0,312 244,349 M-20,191 C75,227 18,335 151,370 M723,152 C651,179 689,315 504,360 M723,230 C677,241 684,358 567,385"
+                      Stroke="{StaticResource PilotRibbon}" StrokeThickness=".9" Opacity=".58"/>
+                <Path Data="M-4,444 Q73,415 111,464 T218,523 M-6,497 Q51,448 118,479 T214,537 M722,412 Q638,445 623,475 T515,523 M722,435 Q662,452 631,486 T492,538"
+                      Stroke="#654592E4" StrokeThickness=".75"/>
+                <Path Data="M-2,446 L34,416 82,434 100,401 135,429 M44,514 L93,490 126,506 160,485 M581,442 L607,456 654,411 669,436 722,429 M619,509 L662,487 690,516 M129,98 L167,58 204,75 237,46 M513,65 L558,92 603,50 661,57"
+                      Stroke="#77C6BCFF" StrokeThickness=".7"/>
+                <Path Data="M34,416h.2 M82,434h.2 M100,401h.2 M135,429h.2 M44,514h.2 M93,490h.2 M126,506h.2 M160,485h.2 M581,442h.2 M607,456h.2 M654,411h.2 M669,436h.2 M619,509h.2 M662,487h.2 M690,516h.2 M129,98h.2 M167,58h.2 M204,75h.2 M237,46h.2 M513,65h.2 M558,92h.2 M603,50h.2 M661,57h.2"
+                      Stroke="#EFF0FF" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                <Path Stroke="#BFDFF0FF" StrokeThickness="1.35" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      Data="M25,77h.1 M34,134h.1 M16,142h.1 M50,98h.1 M75,158h.1 M85,146h.1 M122,178h.1 M81,75h.1 M136,78h.1 M147,51h.1 M169,120h.1 M211,45h.1 M298,32h.1 M320,20h.1 M420,27h.1 M479,43h.1 M523,105h.1 M577,36h.1 M617,72h.1 M628,148h.1 M640,96h.1 M685,73h.1 M699,162h.1 M620,18h.1 M661,185h.1 M605,214h.1 M696,216h.1 M27,225h.1 M34,214h.1 M61,261h.1 M14,296h.1 M31,297h.1 M58,328h.1 M98,332h.1 M41,363h.1 M109,390h.1 M58,383h.1 M93,427h.1 M156,398h.1 M135,445h.1 M684,295h.1 M696,338h.1 M672,347h.1 M613,392h.1 M654,380h.1 M679,377h.1 M646,438h.1 M565,425h.1 M639,481h.1 M553,478h.1 M512,504h.1 M547,496h.1 M652,526h.1 M694,537h.1 M474,534h.1 M26,473h.1 M49,460h.1 M58,541h.1 M115,523h.1 M201,489h.1 M223,502h.1 M249,532h.1 M277,510h.1 M378,544h.1"/>
+                <Path x:Name="PilotVega" Opacity=".92" Fill="#FEFDFF"
+                      Data="M82,424 L83.6,432 91,434 83.6,436 82,444 80.4,436 73,434 80.4,432Z M603,42 L604.3,49 610,50 604.3,51 603,58 601.7,51 596,50 601.7,49Z M689,236 l1,5 5,1 -5,1 -1,5 -1,-5 -5,-1 5,-1Z M167,52 l1,5 5,1 -5,1 -1,5 -1,-5 -5,-1 5,-1Z M662,480 l1,6 6,1 -6,1 -1,6 -1,-6 -6,-1 6,-1Z"/>
+                <Path x:Name="PilotSirius" Opacity=".94" Fill="#C7F6FF"
+                      Data="M654,400 L656,409 664,411 656,413 654,422 652,413 644,411 652,409Z M25,111 l1,6 6,1 -6,1 -1,6 -1,-6 -6,-1 6,-1Z M513,57 l1,7 7,1 -7,1 -1,7 -1,-7 -7,-1 7,-1Z M126,499 l1,6 6,1 -6,1 -1,6 -1,-6 -6,-1 6,-1Z M41,288 l1,6 6,1 -6,1 -1,6 -1,-6 -6,-1 6,-1Z"/>
+                <Border Width="715" Height="551" Canvas.Left=".5" Canvas.Top=".5" BorderThickness="1.6" CornerRadius="19">
+                  <Border.BorderBrush>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint=".9,.95">
+                      <GradientStop Color="#AF77FD" Offset="0"/><GradientStop Color="#5964BD" Offset=".22"/>
+                      <GradientStop Color="#81ECFF" Offset=".45"/><GradientStop Color="#50599C" Offset=".61"/>
+                      <GradientStop Color="#9961E6" Offset=".81"/><GradientStop Color="#60D6FF" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Border.BorderBrush>
+                </Border>
+              </Canvas>
+              <Canvas x:Name="PilotWave" Width="716" Height="552" Opacity="0">
+                <Canvas.RenderTransform><ScaleTransform CenterX="358" CenterY="322"/></Canvas.RenderTransform>
+                <Ellipse Width="788" Height="622" Canvas.Left="-36" Canvas.Top="11">
+                  <Ellipse.Fill>
+                    <RadialGradientBrush>
+                      <GradientStop Color="#00533ED9" Offset=".66"/><GradientStop Color="#195C30F0" Offset=".76"/>
+                      <GradientStop Color="#588A4DFF" Offset=".89"/><GradientStop Color="#424ACAFF" Offset=".95"/><GradientStop Color="#005741F9" Offset="1"/>
+                    </RadialGradientBrush>
+                  </Ellipse.Fill>
+                </Ellipse>
+                <Ellipse Canvas.Left="-9" Canvas.Top="34" Width="734" Height="576" Stroke="{StaticResource PilotRibbon}" StrokeThickness="1.6"/>
+                <Ellipse Canvas.Left="2" Canvas.Top="42" Width="712" Height="560" Stroke="#9971B3FB" StrokeThickness="1"/>
+                <Ellipse Canvas.Left="10" Canvas.Top="48" Width="696" Height="548" Stroke="#ECD3FDFF" StrokeThickness="2.3" StrokeDashArray=".4 8 1 13" StrokeDashCap="Round"/>
+              </Canvas>
+            </Grid>
+            <Canvas Width="668" Height="175" ClipToBounds="True" IsHitTestVisible="False">
+              <Canvas.OpacityMask>
+                <LinearGradientBrush MappingMode="Absolute" StartPoint="0,0" EndPoint="0,175">
+                  <GradientStop Color="#00FFFFFF" Offset="0"/><GradientStop Color="#FFFFFFFF" Offset=".044"/>
+                  <GradientStop Color="#FFFFFFFF" Offset=".90"/><GradientStop Color="#00FFFFFF" Offset="1"/>
+                </LinearGradientBrush>
+              </Canvas.OpacityMask>
+              <Ellipse Width="610" Height="178" Canvas.Left="29" Canvas.Top="-2" Fill="{StaticResource PilotAzure}" Opacity=".4"/>
+              <Path Data="M61,123 Q336,0 607,123 M124,124 Q334,30 544,124" Stroke="#26498BBE" StrokeThickness=".9"/>
+              <Path Data="M107,94 H113 M110,91 V97 M238,31 H244 M241,28 V34 M441,82 H446 M443.5,79.5 V84.5 M513,49 H521 M517,45 V53 M590,101 H595 M592.5,98.5 V103.5" Stroke="#9EC4ED" StrokeThickness=".8"/>
+              <Path Data="M155,120 h2 M183,63 h2 M211,103 h2 M279,20 h2 M305,67 h2 M354,15 h2 M384,51 h2 M480,111 h2 M482,39 h2 M551,65 h2 M569,124 h2 M129,69 h2 M423,13 h2" Stroke="#CDEAFF" StrokeThickness="1.4"/>
+              <Ellipse Canvas.Left="254" Canvas.Top="7" Width="160" Height="160" Stroke="#406ABBFF" StrokeThickness="1"/>
+              <Ellipse Canvas.Left="269" Canvas.Top="22" Width="130" Height="130" Stroke="#254F8FDE" StrokeThickness=".8"/>
+              <Path Data="M253,87 H266 M402,87 H415 M334,4 V15 M334,159 V170" Stroke="#A8D6FF" StrokeThickness="1.2"/>
+              <Canvas x:Name="PilotDormant" Opacity=".54">
+                <Image Canvas.Left="183" Canvas.Top="65" Source="{StaticResource PilotHull}" Width="53" Height="59" Opacity=".85"/>
+                <Image Canvas.Left="432" Canvas.Top="65" Source="{StaticResource PilotHull}" Width="53" Height="59" Opacity=".85"/>
+                <Image Canvas.Left="296" Canvas.Top="22" Source="{StaticResource PilotHull}" Width="76" Height="85"/>
+              </Canvas>
+              <Canvas x:Name="PilotCorona" Opacity="0">
+                <Canvas.RenderTransform><ScaleTransform CenterX="334" CenterY="88"/></Canvas.RenderTransform>
+                <Ellipse Width="540" Height="238" Canvas.Left="64" Canvas.Top="-31" Fill="{StaticResource PilotAzure}"/>
+                <Ellipse Width="226" Height="226" Canvas.Left="221" Canvas.Top="-25" Stroke="#DFD5FDFF" StrokeThickness="1.5"/>
+                <Ellipse Width="252" Height="252" Canvas.Left="208" Canvas.Top="-38" Stroke="#A0A2DFFF" StrokeDashArray="3 9 1 5"/>
+                <Path Data="M32,87 L293,83 334,77 375,83 636,87 375,91 334,99 293,91Z" Fill="{StaticResource PilotRibbon}"/>
+                <Path Data="M146,133 L231,107 M160,33 L209,49 M524,22 L468,42 M431,103 L566,147 M192,157 L208,147 M502,66 L610,50 M201,77 L94,69"
+                      Stroke="{StaticResource PilotRibbon}" StrokeThickness="1.1"/>
+              </Canvas>
+              <Canvas x:Name="PilotFleet" Opacity="0">
+                <Canvas x:Name="PilotOrbits">
+                  <Ellipse Canvas.Left="253" Canvas.Top="6" Width="162" Height="162" Stroke="{StaticResource PilotRibbon}" StrokeThickness="1.6"/>
+                  <Ellipse Canvas.Left="263" Canvas.Top="16" Width="142" Height="142" Stroke="#A6CCEDFF" StrokeThickness="2" StrokeDashArray=".5 4 1 6" StrokeDashCap="Round"/>
+                  <Path Data="M-12,159 C153,88 243,150 334,122 S492,85 680,138 M-10,150 C144,87 212,132 324,144 S526,80 676,146"
+                        Stroke="{StaticResource PilotRibbon}" StrokeThickness="1.15"/>
+                  <Path Data="M22,166 Q334,54 646,166 M14,144 Q334,229 654,144" Stroke="{StaticResource PilotRibbon}" StrokeThickness=".7" Opacity=".7"/>
+                  <Path Data="M133,105 l1.5,7 7,1.5 -7,1.5 -1.5,7 -1.5,-7 -7,-1.5 7,-1.5Z M535,121 l1.4,6 6,1.4 -6,1.4 -1.4,6 -1.4,-6 -6,-1.4 6,-1.4Z"
+                        Fill="#F4FAFF"/>
+                </Canvas>
+                <Canvas x:Name="PilotPort" Canvas.Left="200" Canvas.Top="49" Opacity=".85">
+                  <Canvas.RenderTransform><TranslateTransform/></Canvas.RenderTransform>
+                  <Image Source="{StaticResource PilotHull}" Width="53" Height="59"/>
+                  <Image x:Name="PilotPortBurn" Source="{StaticResource PilotEngines}" Canvas.Left="3" Canvas.Top="45" Width="47" Height="70"/>
+                </Canvas>
+                <Canvas x:Name="PilotStarboard" Canvas.Left="415" Canvas.Top="49" Opacity=".85">
+                  <Canvas.RenderTransform><TranslateTransform/></Canvas.RenderTransform>
+                  <Image Source="{StaticResource PilotHull}" Width="53" Height="59"/>
+                  <Image x:Name="PilotStarboardBurn" Source="{StaticResource PilotEngines}" Canvas.Left="3" Canvas.Top="45" Width="47" Height="70"/>
+                </Canvas>
+                <Canvas x:Name="PilotLeader" Canvas.Left="296" Canvas.Top="5">
+                  <Canvas.RenderTransform><TranslateTransform/></Canvas.RenderTransform>
+                  <Image Source="{StaticResource PilotHull}" Width="76" Height="85"/>
+                  <Image x:Name="PilotCore" Source="{StaticResource PilotEngines}" Canvas.Left="4" Canvas.Top="64" Width="68" Height="100"/>
+                </Canvas>
+              </Canvas>
+            </Canvas>
+            <Button x:Name="PilotBack" Style="{StaticResource PillSecondary}" AutomationProperties.Name="Go back" VerticalAlignment="Top" HorizontalAlignment="Left" Height="36" MinWidth="106" Padding="12,0" Margin="0">
+              <StackPanel Orientation="Horizontal">
+                <Path Data="M6,0 L0,6 6,12 M0,6 H14" Stroke="#D3E8FC" StrokeThickness="1.6" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <TextBlock Text="Go back" FontSize="14"/>
+              </StackPanel>
+            </Button>
+            <TextBlock Grid.Row="1" Text="Would you like to enable player bots?" FontSize="29" FontFamily="Segoe UI Variable Display, Segoe UI" FontWeight="Light" Foreground="#F3F7FB" HorizontalAlignment="Center"/>
+            <TextBlock Grid.Row="2" x:Name="PilotNote" Foreground="#ADC2D5" FontSize="14.5" TextAlignment="Center" TextWrapping="Wrap" Margin="0,9,0,0" Text="These are real players as far as the server knows. No trickery. Rare to see."/>
+            <StackPanel Grid.Row="3" x:Name="PilotOptions" VerticalAlignment="Center" Margin="0,12,0,0">
+              <Grid Height="54">
+                <Canvas x:Name="PilotSwitchAura" Width="668" Height="54" IsHitTestVisible="False" Opacity="0">
+                  <Ellipse Canvas.Left="127" Canvas.Top="-32" Width="414" Height="118" Fill="{StaticResource PilotViolet}"/>
+                  <Path Data="M51,28 C156,76 204,0 334,29 S533,5 619,25 M48,37 C170,64 215,0 334,23 S501,11 624,38"
+                        Stroke="{StaticResource PilotRibbon}" StrokeThickness="1.15"/>
+                  <Path Data="M106,23 C181,-2 222,54 334,30 S490,57 580,26 M132,22 C200,7 242,44 334,28 S468,50 539,35"
+                        Stroke="{StaticResource PilotRibbon}" StrokeThickness=".7" Opacity=".68"/>
+                  <Path Data="M183,30 l1.5,7 7,1.5 -7,1.5 -1.5,7 -1.5,-7 -7,-1.5 7,-1.5Z M241,9 l1,5 5,1 -5,1 -1,5 -1,-5 -5,-1 5,-1Z M418,30 l1,5 5,1 -5,1 -1,5 -1,-5 -5,-1 5,-1Z M502,10 l1.6,8 8,1.6 -8,1.6 -1.6,8 -1.6,-8 -8,-1.6 8,-1.6Z"
+                        Fill="#E1F4FF"/>
+                  <Path Stroke="#CCD4F6FF" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeThickness="1.8"
+                        Data="M134,28h.1 M152,43h.1 M169,34h.1 M187,10h.1 M202,48h.1 M230,21h.1 M247,35h.1 M258,12h.1 M408,17h.1 M425,13h.1 M435,28h.1 M458,44h.1 M482,22h.1 M521,15h.1 M537,34h.1 M557,22h.1"/>
+                </Canvas>
+                <CheckBox x:Name="PilotEnabled" Style="{StaticResource PilotToggle}" HorizontalAlignment="Center"
+                          AutomationProperties.Name="Enable real-player bots?" AutomationProperties.HelpText="{Binding Text, ElementName=PilotFit}"
+                          AutomationProperties.ItemStatus="{Binding Text, ElementName=PilotSummary}"/>
+                <Canvas x:Name="PilotLaunchDust" Width="130" Height="54" IsHitTestVisible="False" Opacity="0">
+                  <Canvas.RenderTransform><TranslateTransform/></Canvas.RenderTransform>
+                  <Path Fill="#F6FCFF" Data="M26,8 l1,5 5,1 -5,1 -1,5 -1,-5 -5,-1 5,-1Z M58,33 l1.4,7 7,1.4 -7,1.4 -1.4,7 -1.4,-7 -7,-1.4 7,-1.4Z M84,3 l1,6 6,1 -6,1 -1,6 -1,-6 -6,-1 6,-1Z M113,24 l1.4,7 7,1.4 -7,1.4 -1.4,7 -1.4,-7 -7,-1.4 7,-1.4Z"/>
+                  <Path Data="M4,19 L23,14 M19,46 L53,41 M34,17 L78,10 M72,39 L109,32" Stroke="{StaticResource PilotRibbon}" StrokeThickness="1.4"/>
+                </Canvas>
+              </Grid>
+              <TextBlock x:Name="PilotFit" HorizontalAlignment="Center" Foreground="#F2F6FF" FontSize="18" FontWeight="SemiBold" Margin="0,10,0,0" AutomationProperties.LiveSetting="Polite"/>
+              <Viewbox Height="20" Margin="0,1,0,9" StretchDirection="DownOnly">
+                <TextBlock x:Name="PilotSummary" Foreground="#C9DDF4" FontSize="13.5" AutomationProperties.LiveSetting="Polite"/>
+              </Viewbox>
+              <Button x:Name="PilotChange" Style="{StaticResource PillSecondary}" Height="36" Padding="15,0" MinWidth="164" HorizontalAlignment="Center" AutomationProperties.Name="Change defaults">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock Text="Change defaults" FontSize="14" Foreground="#BDE0FF"/>
+                  <Path Margin="10,0,0,0" VerticalAlignment="Center" Data="M0,0 L4,4 0,8" Stroke="#BDE0FF" StrokeThickness="1.5"/>
+                </StackPanel>
+              </Button>
+            </StackPanel>
+            <TextBlock Grid.Row="4" x:Name="PilotFine" FontSize="13" Foreground="#A6BACD" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Bottom">
+              <Button x:Name="PilotSave" Style="{StaticResource PillPrimary}" MinWidth="170" Margin="6,0"/>
+              <Button x:Name="PilotCancel" Style="{StaticResource PillSecondary}" MinWidth="150" Margin="6,0" Content="Cancel"/>
+            </StackPanel>
+          </Grid>
+          <Grid x:Name="PilotPage" Margin="24,20" Visibility="Collapsed" VerticalAlignment="Center">
+            <Grid.RenderTransform><TranslateTransform/></Grid.RenderTransform>
+          </Grid>
+          </Grid>
         </Border>
       </Grid>
 

@@ -305,11 +305,10 @@ impl SystemTask {
         });
     }
     fn record_loss(&mut self, loss: SecurityLoss) {
-        if !self.profiles.record_security_loss(loss) { self.pending_losses_of_security.push(loss); }
-    }
-    pub(super) fn retry_security_losses(&mut self) {
-        let work = &self.profiles;
-        self.pending_losses_of_security.retain(|loss| !work.record_security_loss(*loss));
+        // A scaled loss in a zero-security system is exactly zero.
+        if loss.modification < 0.0 {
+            self.record_event(crucysian_storage::space_events::SpaceEvent::Standing(loss));
+        }
     }
     /// A pilot's new security status: the guards judge by it, and the grid's
     /// overviews show it.
@@ -454,7 +453,7 @@ impl SystemTask {
             if let Ok(ball) = self.add_entity(ty, kind, staging, Some(landing), None) { members.push(ball); }
         }
         let whole = size > 0 && members.len() == size;
-        if !whole { for ball in std::mem::take(&mut members) { self.remove_entity(ball, false); } }
+        if !whole { for ball in std::mem::take(&mut members) { self.remove_entity(ball, None); } }
         self.route_bubbles(Vec::new());
         whole.then_some(members)
     }

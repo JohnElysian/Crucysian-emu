@@ -1,5 +1,34 @@
 mod console_ui;
 
+/// Aggregate the existing cost counters without copying SQL or pilot data.
+#[cfg(feature = "day-test")]
+fn day_costs(runtime: &tokio::runtime::Runtime, storage: Storage) {
+    storage.start_ledger();
+    runtime.spawn(async move {
+        let mut last = Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let costs = storage.take_ledger();
+            crucysian_server::space::exercise::report();
+            crucysian_server::session::packing::report();
+            let elapsed = last.elapsed().as_millis();
+            last = Instant::now();
+            for writer in [true, false] {
+                let costs = costs.iter().filter(|c| c.writer == writer);
+                let calls: u64 = costs.clone().map(|c| c.jobs).sum();
+                let busy: u128 = costs.clone().map(|c| c.run.as_micros()).sum();
+                let wait: u128 = costs.clone().map(|c| c.waited.as_micros()).sum();
+                let top = costs.take(10).map(|c| format!("{}={}/{}/{}",
+                    c.site.rsplit(['/', '\\']).next().unwrap_or(&c.site),
+                    c.jobs, c.run.as_micros(), c.waited.as_micros()
+                )).collect::<Vec<_>>().join(" ");
+                let side = if writer { "write" } else { "read" };
+                eprintln!("storage {side} ms={elapsed} jobs={calls} us={busy} waited={wait} {top}");
+            }
+        }
+    });
+}
+
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use console_ui::{Console, Field};
@@ -213,6 +242,14 @@ fn run() -> Result<()> {
         }
     };
     let config = Config::load(&args.config)?;
+    #[cfg(feature = "day-test")]
+    let _day = {
+        ensure!(cfg!(developer_copy) && args.config == Path::new("config/default.toml")
+            && args.keys.is_none() && !config.development.dev_mode, "Use a disposable day-test install");
+        crucysian_domain::clock::exercise::start(
+            &config.server.listen, &config.tools.listen, config.server.lan, &config.runtime.database,
+        )?
+    };
     // The universe builder makes the database; the server never starts an empty one.
     let database = Path::new(&config.runtime.database);
     ensure!(database.is_file(), UNIVERSE_NOT_BUILT);
@@ -288,6 +325,10 @@ fn run() -> Result<()> {
                 "executable paged in: {pages} pages in {} ms",
                 started.elapsed().as_millis()
             );
+            #[cfg(windows)]
+            if !args.services_check && args.seed_rush.is_none() {
+                storage.prepare_write_log(config.server.max_sessions)?;
+            }
             let started = std::time::Instant::now();
             let (writer, reader) = storage.warm_statements()?;
             eprintln!(
@@ -331,6 +372,7 @@ fn run() -> Result<()> {
                     faction_warfare_receipt: catalog(&config.catalogs.faction_warfare)?,
                     epic_arcs_receipt: catalog(&config.catalogs.epic_arcs)?,
                     agent_locations_receipt: catalog(&config.catalogs.agent_locations)?,
+                    dungeon_pack: catalog(&config.catalogs.dungeons)?,
                     certificates_receipt: catalog(&config.catalogs.certificates)?,
                     insurance_seed: catalog(&config.catalogs.insurance_prices)?
                         .zip(catalog(&config.catalogs.insurance_receipt)?),
@@ -395,6 +437,12 @@ fn run() -> Result<()> {
                 if std::env::var_os("CRUCYSIAN_PROFILE_STORAGE").as_deref() == Some(std::ffi::OsStr::new("1")) {
                     storage.profile_storage_calls();
                 }
+                #[cfg(feature = "day-test")]
+                if std::env::var_os("CRUCYSIAN_WAL_TRAFFIC").is_some() {
+                    day_costs(&runtime, storage.clone());
+                }
+                #[cfg(feature = "day-test")]
+                let owners = crucysian_server::space::exercise::start_owners()?;
                 let result = runtime.block_on(prepared.run());
                 if let Some(c) = &console {
                     c.stopping("Closing your universe safely");
@@ -402,6 +450,8 @@ fn run() -> Result<()> {
                 // Closing the console window leaves Windows about five seconds before it
                 // ends the process: stop the runtime, then let in-flight work release.
                 runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+                #[cfg(feature = "day-test")]
+                owners.shutdown_timeout(std::time::Duration::from_secs(1));
                 result
             }
         })();

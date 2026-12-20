@@ -27,7 +27,7 @@
 //! so it differs between two clients too, as CCP recorded when sorting it in 2019
 //! (`62c0f0b`). Here a box's children keep the order they came in, which is that
 //! set's own order whenever no two of them share a bucket.
-use std::collections::HashMap;
+use crate::GridMap;
 
 pub type Vector = [f64; 3];
 /// A box's grid coordinates within its level.
@@ -337,10 +337,10 @@ impl Walk {
 #[derive(Default)]
 pub struct Partition {
     /// Each ball's slot in `balls`.
-    placed: HashMap<i64, usize>,
+    placed: GridMap<i64, usize>,
     balls: Slots<Placed>,
     /// Each box's slot in `boxes`.
-    cells: HashMap<Cell, usize>,
+    cells: GridMap<Cell, usize>,
     boxes: Slots<Node>,
 }
 
@@ -357,7 +357,6 @@ impl Partition {
         if slot.is_some_and(|slot| self.balls.get(slot).spot == spot) {
             return; // the same configuration (InsertBallInBoxes' early return)
         }
-        let keys = spot.keys();
         // Its new box is made before it leaves the old ones, so their parents last.
         self.box_at(Cell { level: spot.level, key: spot.centre });
         let slot = match slot {
@@ -371,13 +370,22 @@ impl Partition {
                 slot
             }
         };
-        let mut order = Ordered::new();
-        for &key in &keys {
-            let at = self.box_at(Cell { level: spot.level, key });
+        let mut boxes = std::mem::take(&mut self.balls.get_mut(slot).boxes);
+        if spot.reach == Reach::Faces([0; 3]) {
+            // Only one box, so no temporary neighbour list or hash
+            // ordering is needed. Leaving can have pruned the old box.
+            let at = self.box_at(Cell { level: spot.level, key: spot.centre });
             self.boxes.get_mut(at).balls.insert(ball_hash(ball), (ball, slot));
-            order.insert(box_hash(level, key), (key, at));
+            boxes.push(at);
+        } else {
+            let mut order = Ordered::new();
+            for key in spot.keys() {
+                let at = self.box_at(Cell { level: spot.level, key });
+                self.boxes.get_mut(at).balls.insert(ball_hash(ball), (ball, slot));
+                order.insert(box_hash(level, key), (key, at));
+            }
+            boxes.extend(order.iter().map(|(_, at)| at));
         }
-        let boxes = order.iter().map(|(_, at)| at).collect();
         *self.balls.get_mut(slot) = Placed { spot, boxes };
     }
     pub fn remove(&mut self, ball: i64) {
@@ -405,10 +413,12 @@ impl Partition {
     }
     /// Take a ball out of its boxes (`Ball::DeleteBallFromBoxes`).
     fn leave(&mut self, ball: i64, slot: usize) {
-        for at in std::mem::take(&mut self.balls.get_mut(slot).boxes) {
+        let mut boxes = std::mem::take(&mut self.balls.get_mut(slot).boxes);
+        for at in boxes.drain(..) {
             self.boxes.get_mut(at).balls.remove(ball_hash(ball), (ball, slot));
             self.prune(at);
         }
+        self.balls.get_mut(slot).boxes = boxes;
     }
     /// Drop a box holding nothing, and then its parent if that now holds nothing.
     fn prune(&mut self, mut at: usize) {
@@ -505,6 +515,35 @@ mod tests {
         assert_eq!(level_for(250.0), 4);
         assert_eq!(level_for(3_532.0), 2);
         assert_eq!(level_for(6.0e6), 0);
+    }
+
+    #[test]
+    fn leaving_a_shared_face_for_a_single_cell_clears_the_old_boxes() {
+        let mut partition = Partition::new();
+        let level = level_for(100.);
+        let cell = key(level, [0.; 3]);
+        let a = centre_of(level, cell);
+        let b = centre_of(level, offset(level, cell, [1, 0, 0]));
+        let crossing = [low(level, cell.0 + 1) - 1., a[1], a[2]];
+        partition.insert(1, a, 0., 100., 1.);
+        partition.insert(2, b, 0., 100., 1.);
+        for _ in 0..16 {
+            for (position, neighbours) in [
+                (a, vec![1]), (crossing, vec![1, 2]), (b, vec![2]), (crossing, vec![1, 2]),
+            ] {
+                partition.insert(3, position, 0., 100., 1.);
+                assert_eq!(near(&partition, 3), neighbours);
+                for fixed in [1, 2] {
+                    assert_eq!(near(&partition, fixed).contains(&3), neighbours.contains(&fixed));
+                }
+            }
+            partition.remove(3);
+            assert!(near(&partition, 1).is_empty());
+            assert!(near(&partition, 2).is_empty());
+        }
+        partition.remove(1);
+        partition.remove(2);
+        assert!(partition.cells.is_empty());
     }
 
     #[test]

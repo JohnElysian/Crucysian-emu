@@ -286,7 +286,12 @@ impl Storage {
         P: Send + 'static,
         F: FnOnce(&ReprocessingReceipt) -> Result<P> + Send + 'static,
     {
-        self.call(move |conn| Ok(turn(conn, &plan, &catalog, prepare)))?
+        // Let the writer translate its precise publication-fence triggers
+        // after the failed turn rolls back. Keep mailbox errors distinct.
+        self.call(move |conn| match turn(conn, &plan, &catalog, prepare) {
+            Err(ReprocessingError::Storage(error)) => Err(error),
+            result => Ok(result),
+        })?
     }
 }
 

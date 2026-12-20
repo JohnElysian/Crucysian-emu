@@ -58,6 +58,10 @@ pub const SECURE_COMMERCE_COMMISSION: i64 = 1_000_132;
 pub const INSURANCE_TREASURY: i64 = 100_000_005;
 /// CONCORD pays NPC bounty prizes from a private treasury wallet.
 pub const NPC_BOUNTY_TREASURY: i64 = 100_000_003;
+/// Schools fund each new character once from a private treasury wallet.
+pub const STARTING_FUNDS_TREASURY: i64 = 100_000_006;
+/// Private settlement wallet. The visible payer is the assigning agent.
+pub const MISSION_TREASURY: i64 = 100_000_007;
 /// The balance an `OnAccountChange` names for a cash key (00105:250, 262): 'cash' for the
 /// first, then 'cash2' to 'cash7'. `None` for any other key.
 pub fn cash_balance_name(key: i64) -> Option<String> {

@@ -36,7 +36,9 @@ impl Storage {
     ) -> Result<Vec<(u32, String, u32)>> {
         use super::name_keys::{NameKind, with_prefix};
         self.read(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let mut found = Vec::new();
+            let mut budget = MAX_SEARCH_CANDIDATES;
             for (kind, type_id, sql) in [
                 (NameKind::Corporation, 2, "SELECT name FROM player_corporations WHERE corporation_id=?1"),
                 (NameKind::Alliance, 16159, "SELECT name FROM alliances WHERE alliance_id=?1"),
@@ -46,18 +48,22 @@ impl Storage {
                 {
                     continue;
                 }
-                for (owner, key) in with_prefix(conn, kind, pattern.prefix(), MAX_SEARCH_CANDIDATES)? {
-                    if found.len() == limit {
-                        return Ok(found);
+                if found.len() == limit { break; }
+                for (owner, key) in with_prefix(&tx, kind, pattern.prefix(), budget + 1)? {
+                    if budget == 0 {
+                        return Err(Error::Conflict("public search work budget exhausted"));
                     }
+                    budget -= 1;
                     if pattern.matches_folded(&key) {
-                        let name: String = conn.prepare_cached(sql)?.query_row([owner], |r| r.get(0))?;
+                        let name: String = tx.prepare_cached(sql)?.query_row([owner], |r| r.get(0))?;
                         let owner = u32::try_from(owner)
                             .map_err(|_| Error::Integrity("invalid organization identity".into()))?;
                         found.push((owner, name, type_id));
+                        if found.len() == limit { break; }
                     }
                 }
             }
+            tx.commit()?;
             Ok(found)
         })
     }
@@ -196,6 +202,33 @@ fn read_public_character_owners(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn an_exhausted_organization_prefix_never_returns_a_false_empty_result() -> Result<()> {
+        use crucysian_domain::{ids, name_search::NameSearch};
+        let dir = tempfile::tempdir()?;
+        let db = crate::characters::tests::fixture(&dir.path().join("organizations.sqlite"))?;
+        let creator = db.create_character_transaction(crate::characters::tests::command(1, "Founder", 1))?.character_id;
+        db.call(move |conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare("INSERT INTO player_corporations(corporation_id,name,ticker,description,url,ceo_id,creator_id,station_id,shares,member_limit,allowed_races,tax_rate,is_recruiting,created_filetime)
+                    VALUES(?1,?2,?3,'','',?4,?4,6,1000,10,1,0,0,1)")?;
+                for i in 0..=MAX_SEARCH_CANDIDATES {
+                    let name = if i == MAX_SEARCH_CANDIDATES { "River West".into() } else { format!("River {i:05}") };
+                    insert.execute(rusqlite::params![ids::FIRST_PLAYER_CORPORATION + i as i64, name, format!("R{i:04}"), creator])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        db.initialize_name_keys()?;
+        let search = |s| db.search_organizations(NameSearch::parse(s).unwrap(), 500, OrganizationScope::Both);
+        assert_eq!(search("River West")?.len(), 1);
+        assert_eq!(search("River*")?.len(), 500);
+        assert!(matches!(search("River* West*"), Err(Error::Conflict("public search work budget exhausted"))));
+        Ok(())
+    }
 
     #[test]
     fn requested_public_identity_survives_pending_deletion_and_incomplete_is_not_absent()

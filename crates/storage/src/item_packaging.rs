@@ -152,6 +152,16 @@ fn assemble(
         if facts.quantity == 1 {
             tx.prepare_cached("UPDATE item_metadata SET encoded_singleton=1 WHERE item_id=?1")?.execute([item],
             )?;
+            // A single purchased or built hull keeps its stack ID. Character
+            // selection needs an explicit name record even if it has no name.
+            if assembly == Assembly::Ship {
+                tx.prepare_cached(
+                    "INSERT INTO item_custom_names(item_id,custom_name)
+                     SELECT ?1,NULL WHERE NOT EXISTS(
+                        SELECT 1 FROM item_custom_names WHERE item_id=?1)",
+                )?
+                .execute([item])?;
+            }
             receipt.changed.push(row(
                 request,
                 item_id,
@@ -196,6 +206,21 @@ fn assemble(
             ),
             facts.quantity as u64,
         ));
+    }
+    if assembly == Assembly::Ship {
+        // A purchased or manufactured stack has no per-hull condition. Only
+        // the actual assembled item gets one. Preserve all previous state
+        // when reassembling an existing hull, including its charge history.
+        for hull in receipt.changed.iter().chain(&receipt.created) {
+            let ship = id(hull.item.id)?;
+            if dogma::ship_condition_in_transaction(tx, character, ship)?.is_none() {
+                tx.prepare_cached(
+                    "INSERT INTO docked_ship_initializations
+                     VALUES(?1,?2,1,NULL,1,1,1,0.0,0.0,0,0)",
+                )?
+                .execute(params![ship, character])?;
+            }
+        }
     }
     bump_revision(tx, character)?;
     Ok(receipt)
@@ -419,13 +444,22 @@ mod tests {
                 )?)
             })
         };
+        let condition = |item: u64| {
+            db.read(|conn| {
+                let tx = conn.transaction()?;
+                dogma::ship_condition_in_transaction(&tx, id(character)?, id(item)?)
+            })
+        };
+        let pristine = Some(dogma::RookieShipCondition::pristine());
         assert_eq!(singleton(packaged)?, 0);
+        assert_eq!(condition(packaged)?, None);
 
         // Assemble in place, then a second request is an honest refusal.
         let commit = db.assemble_personal_ships(request, vec![packaged], |_| Ok(()))?;
         assert_eq!(commit.receipt.changed.len(), 1);
         assert_eq!(commit.receipt.changed[0].encoded_singleton, 1);
         assert_eq!(singleton(packaged)?, 1);
+        assert_eq!(condition(packaged)?, pristine);
         assert!(matches!(
             db.assemble_personal_ships(request, vec![packaged], |_| Ok(())),
             Err(Error::Invalid(_))
@@ -440,6 +474,8 @@ mod tests {
         assert_eq!(commit.receipt.reduced[0].1, 3);
         assert_eq!(singleton(stack)?, 0);
         assert_eq!(singleton(commit.receipt.created[0].item.id)?, 1);
+        assert_eq!(condition(stack)?, None);
+        assert_eq!(condition(commit.receipt.created[0].item.id)?, pristine);
 
         // Only ships assemble, and only repackable types repackage.
         let charge = db
@@ -494,6 +530,8 @@ mod tests {
         assert_eq!(singleton(packaged)?, 0);
         let commit = db.repackage_personal_items(request, vec![item(packaged)], |_| Ok(()))?;
         assert!(commit.receipt.changed.is_empty());
+        db.assemble_personal_ships(request, vec![packaged], |_| Ok(()))?;
+        assert_eq!(condition(packaged)?, pristine);
         db.shutdown()?;
         Ok(())
     }

@@ -26,7 +26,7 @@ pub const GROUP_WRECK: u64 = 186;
 /// The flag of an item inside a wreck: none (`const.flagNone`, 01750:90).
 pub const WRECK_CONTENTS_FLAG: u32 = 0;
 /// Every item a hull may hold, fitted, in cargo or nested: a loss refuses more.
-const MAX_LOST_ITEMS: usize = 10_000;
+pub(super) const MAX_LOST_ITEMS: usize = 10_000;
 /// Corpse types in the target's constants (01750:727-728).
 const MALE_CORPSE: u64 = 25;
 const FEMALE_CORPSE: u64 = 29148;
@@ -289,7 +289,7 @@ impl Storage {
         self.read_settled_skills(skills, Arc::clone(&rules), move |tx, on| {
             let profile = characters::snapshot_in_transaction(tx, id(request.account_id)?, id(request.character_id)?)?;
             request.validate_context(&profile)?;
-            super::docked_relocation::context_change_preview(tx, skills, &rules, evaluator.clone(), profile, on)
+            super::docked_relocation::context_change_preview(tx, skills, &rules, evaluator.clone(), profile, on, super::docked_relocation::SkillView::Snapshot)
         })
     }
 
@@ -435,14 +435,16 @@ impl Storage {
                 }
             };
             super::reprocessing::require_no_incomplete_reprocessing(&tx, character)?;
-            let blocked: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM dogma_transition_outbox WHERE character_id=?1 AND delivered=0) OR EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM inventory_trash_chunks c WHERE c.server_nonce=p.server_nonce)<p.chunk_count)")?
+            let blocked: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM dogma_transition_outbox WHERE character_id=?1 AND delivered=0) OR EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_pending WHERE character_id=?1)")?
                 .query_row([character], |r| r.get(0))?;
             if blocked {
                 return Err(Error::PendingDogmaTransition);
             }
             if let Some(combat) = combat {
                 if combat.ship != before.ship_item_id || combat.character != before.character_id
-                    || !super::combat_checkpoint::persist_checkpoint(&tx, &combat, false, &mut Vec::new())? {
+                    || !super::combat_checkpoint::persist_checkpoint(
+                        &tx, &combat, super::combat_checkpoint::CheckpointPurpose::Loss, &mut Vec::new(),
+                    )? {
                     return Err(Error::Conflict("loss combat context changed"));
                 }
             }
@@ -884,7 +886,9 @@ mod tests {
         p.commit(vec![FitStep::UnloadCharge { charge_id: crystal, to: UnfitPlace::Hangar, quantity: None, merge_into: None }], passives.clone())?;
         let singleton: i64 = p.db.read(move |c| Ok(c.query_row("SELECT encoded_singleton FROM item_metadata WHERE item_id=?1", [item], |r| r.get(0))?))?;
         assert_eq!(singleton, 1);
-        p.commit(vec![load], passives)?;
+        let mut loaded = passives.clone();
+        loaded.push(dogma::charges::PassiveEffectKey { item_id: crystal, effect_id: 596 });
+        p.commit(vec![load], loaded)?;
         crate::space::tests::static_map(&p.db)?;
         let docked = p.db.character_state_snapshot(1, p.character)?;
         let flying = crate::space::tests::commit(&p.db, &docked, crate::space::tests::undock(6), 7)?;
@@ -895,6 +899,8 @@ mod tests {
         let gone = p.db.save_combat_checkpoints(vec![checkpoint(&flying, crystal, wear, 2)])?.pop().unwrap().item;
         assert_eq!((gone.item.id, gone.flag_id), (crystal, 147));
         assert_eq!(p.place(crystal)?, (10, 1, 147));
+        let after = p.db.dogma_charge_snapshot(1, p.character, flying.context_revision)?;
+        assert_eq!(after.passive_effects.iter().map(|s| s.key).collect::<Vec<_>>(), passives);
         let kind: String = p.db.call(move |c| {
             Ok(c.query_row("SELECT o.kind FROM item_destructions d JOIN item_destruction_operations o USING(operation) WHERE d.item_id=?1", [item], |r| r.get(0))?)
         })?;
@@ -910,6 +916,116 @@ mod tests {
             state: Some(CombatState { capacitor: 41.0, shield: 30.0, armor_damage: 7.0, hull_damage: 8.0,
                 slots: vec![SlotUse { item, flag: HIGH, value }], modules: Vec::new() }),
         }
+    }
+
+    #[test]
+    fn terminal_slot_retires_only_its_own_passives_before_docking() -> Result<()> {
+        check_terminal_slot(false)
+    }
+
+    #[test]
+    fn terminal_slot_in_the_dock_transaction_preserves_other_passives() -> Result<()> {
+        check_terminal_slot(true)
+    }
+
+    fn check_terminal_slot(on_dock: bool) -> Result<()> {
+        use crate::dogma::charges::PassiveEffectKey;
+        let p = Pilot::new()?;
+        let module = p.grant(1, LASER as u32, 1)?;
+        let stack = p.grant(2, AMMO as u32, 20)?;
+        let loaded = p.db.reserve_item_ids(1)?[0];
+        let keys = vec![
+            pilot_passive(p.character),
+            PassiveEffectKey { item_id: module, effect_id: 42 },
+            PassiveEffectKey { item_id: loaded, effect_id: 596 },
+            PassiveEffectKey { item_id: loaded, effect_id: 804 },
+        ];
+        p.commit(vec![
+            FitStep::Fit { item_id: module, source_id: 6, flag: HIGH },
+            FitStep::LoadCharge { source_id: stack, flag: HIGH, quantity: 10, crystal: false, ready_at: None, new_id: Some(loaded) },
+        ], keys.clone())?;
+        crate::space::tests::static_map(&p.db)?;
+        let docked = p.db.character_state_snapshot(1, p.character)?;
+        let flying = crate::space::tests::commit(&p.db, &docked, crate::space::tests::undock(6), 7)?;
+        let passives = |context| -> Result<_> {
+            Ok(p.db.dogma_charge_snapshot(1, p.character, context)?.passive_effects)
+        };
+        let before = passives(flying.context_revision)?;
+        assert_eq!(before.iter().map(|s| s.key).collect::<Vec<_>>(), keys);
+        let partial = checkpoint(&flying, loaded, ChargeUse::Ammunition { remaining: 3 }, 1);
+        p.db.save_combat_checkpoints(vec![partial.clone()])?;
+        assert_eq!(passives(flying.context_revision)?, before);
+        let empty = checkpoint(&flying, loaded, ChargeUse::Ammunition { remaining: 0 }, 2);
+        if !on_dock {
+            // A bad count must roll back the entire terminal operation,
+            // including its checkpoint sequence and the destruction journal.
+            p.sql("UPDATE dogma_passive_state SET active_count=3 WHERE character_id=?1", vec![p.character as i64])?;
+            assert!(matches!(p.db.save_combat_checkpoints(vec![empty.clone()]), Err(Error::Integrity(_))));
+            assert_eq!(p.place(loaded)?.1, 3);
+            p.sql("UPDATE dogma_passive_state SET active_count=4 WHERE character_id=?1", vec![p.character as i64])?;
+            assert_eq!(passives(flying.context_revision)?, before);
+            p.db.save_combat_checkpoints(vec![empty.clone(), empty.clone(), partial])?;
+            assert_eq!(passives(flying.context_revision)?, &before[..2]);
+        }
+        let current = p.db.character_state_snapshot(1, p.character)?;
+        let mut dock = crate::space::tests::request(&current, crate::space::SpaceMove::Dock { station: 6 });
+        dock.at_sim_time = empty.at;
+        let home = p.db.commit_space_transition(
+            dock, current, [8; 16], on_dock.then_some(empty), |_, _| Ok(Publication(false)),
+        )?.profile.clone();
+        assert_eq!(passives(home.context_revision)?, &before[..2]);
+
+        // Reproduce an older save with both effects still owned by the spent
+        // slot. The immutable receipt survives a reopen and is safe to replay.
+        p.sql("INSERT INTO dogma_passive_effects VALUES(?1,?2,596,200),(?1,?2,804,200)",
+              vec![p.character as i64, loaded as i64])?;
+        p.sql("UPDATE dogma_passive_state SET active_count=active_count+2 WHERE character_id=?1",
+              vec![p.character as i64])?;
+        assert_eq!(passives(home.context_revision)?, before);
+        p.db.call(crate::combat_checkpoint::reconcile_spent_slots)?;
+        assert_eq!(passives(home.context_revision)?, &before[..2]);
+        let revision = p.revision()?;
+        p.db.call(crate::combat_checkpoint::reconcile_spent_slots)?;
+        assert_eq!(p.revision()?, revision);
+        assert_eq!(p.place(loaded)?.2, 147);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_slot_in_a_loss_is_retired_by_capsule_boarding() -> Result<()> {
+        let p = Pilot::new()?;
+        let evaluator: Arc<dyn dogma::DogmaTransitionEvaluator> = Arc::new(ImplantFixture);
+        p.db.register_dogma_transition_evaluator(&evaluator)?;
+        p.sql("CREATE TABLE static_cache_800006(typeID INTEGER,attributeID INTEGER,value REAL)", vec![])?;
+        p.sql("CREATE TABLE static_cache_800004(attributeID INTEGER,defaultValue REAL)", vec![])?;
+        p.sql("INSERT INTO static_cache_600004 VALUES(26484,186,0.0,0.0)", vec![])?;
+        crate::space::tests::static_map(&p.db)?;
+        let module = p.grant(1, LASER as u32, 1)?;
+        let stack = p.grant(2, AMMO as u32, 20)?;
+        let loaded = p.db.reserve_item_ids(1)?[0];
+        let extra = dogma::charges::PassiveEffectKey { item_id: loaded, effect_id: 596 };
+        p.commit(vec![
+            FitStep::Fit { item_id: module, source_id: 6, flag: HIGH },
+            FitStep::LoadCharge { source_id: stack, flag: HIGH, quantity: 10, crystal: false, ready_at: None, new_id: Some(loaded) },
+        ], vec![pilot_passive(p.character), extra])?;
+        let docked = p.db.character_state_snapshot(1, p.character)?;
+        let flying = crate::space::tests::commit(&p.db, &docked, crate::space::tests::undock(6), 7)?;
+        let empty = checkpoint(&flying, loaded, ChargeUse::Ammunition { remaining: 0 }, 1);
+        let original = planner(p.character);
+        let loss = p.db.commit_combat_loss(
+            request(&flying, 8), unseen(), Some(empty),
+            Arc::clone(crate::characters::tests::skill_manifest().rules()),
+            Arc::new(move |before, after| {
+                let mut plan = original(before, after)?;
+                plan.before_passive_effects.push(extra);
+                Ok(plan)
+            }),
+            |_| false, |_, _| Ok(Publication(false)),
+        )?;
+        assert_eq!(p.place(loaded)?.2, 147);
+        assert_eq!(loss.charges.passive_effects.len(), 1);
+        assert_eq!(loss.charges.passive_effects[0].key, pilot_passive(p.character));
+        Ok(())
     }
 
     #[test]

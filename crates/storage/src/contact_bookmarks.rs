@@ -333,8 +333,19 @@ impl Storage {
             for target in ids {
                 let target=id(target)?;
                 if target==character || !unique.insert(target) { return Err(Error::Invalid("contact identity")); }
-                let exists: bool=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM characters WHERE id=?1 AND coalesce(delete_prepare_time,0)=0)")?.query_row([target],|r|r.get(0))?;
-                if mode != 3 && !exists && !static_targets.contains(&target) { return Err(Error::NotFound); }
+                if mode != 3 && !static_targets.contains(&target) {
+                    // The personal address book accepts both kinds of player
+                    // organization offered by the picker. Blocks and messages
+                    // still require a pilot.
+                    let sql = if kind == 1 && notice.is_none() && crucysian_domain::ids::is_player_organisation(target) {
+                        "SELECT EXISTS(SELECT 1 FROM player_corporations WHERE corporation_id=?1 AND deleted=0)
+                             OR EXISTS(SELECT 1 FROM alliances WHERE alliance_id=?1 AND deleted=0)"
+                    } else {
+                        "SELECT EXISTS(SELECT 1 FROM characters WHERE id=?1 AND coalesce(delete_prepare_time,0)=0)"
+                    };
+                    let exists: bool = tx.prepare_cached(sql)?.query_row([target], |r| r.get(0))?;
+                    if !exists { return Err(Error::NotFound); }
+                }
                 if kind==2 && static_targets.contains(&target) { return Err(Error::Invalid("cannot block NPC owner")); }
                 match mode {
                     0 => { tx.prepare_cached("INSERT INTO contact_bookmark_records(owner_id,kind,record_id,record) VALUES(?1,?2,?3,?4)")?.execute(params![character,kind,target,record.as_ref().unwrap()])?; },
@@ -514,6 +525,43 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[test]
+    fn organizations_returned_by_the_picker_are_personal_contacts() -> Result<()> {
+        use crate::owner_lookup::OrganizationScope;
+        use crucysian_domain::{ids, name_search::NameSearch};
+        let pilot = crate::item_moves::tests::Pilot::new()?;
+        let (db, actor) = (&pilot.db, pilot.character);
+        let creator = pilot.another("Founder", 2)?.character;
+        let (corp, alliance) = (ids::FIRST_PLAYER_CORPORATION, ids::FIRST_ALLIANCE);
+        db.initialize_new_universe(2)?;
+        db.call(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute("INSERT INTO player_corporations(corporation_id,name,ticker,description,url,ceo_id,creator_id,station_id,shares,member_limit,allowed_races,tax_rate,is_recruiting,created_filetime)
+                VALUES(?1,'河 Pioneers','PIONE','','',?2,?2,6,1000,10,1,0,0,1)", params![corp, creator])?;
+            tx.execute("INSERT INTO alliance_profiles VALUES(?1,'HDR')", [alliance])?;
+            tx.execute("INSERT INTO alliances(alliance_id,name,executor_corp_id,creator_corp_id,creator_char_id,start_filetime,url,description)
+                VALUES(?1,'河 Union',?2,?2,?3,1,'','')", params![alliance, corp, creator])?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        db.initialize_name_keys()?;
+        let matches = db.search_organizations(NameSearch::parse("河*").unwrap(), 500, OrganizationScope::Both)?;
+        assert_eq!(matches.len(), 2);
+        let request = ContactBookmarksRequest { account_id: 1, character_id: actor, expected_context_revision: 1 };
+        let change = |action| db.mutate_contacts(request, action, vec![], None, |_| Ok(()));
+        let contact = |id| Contact { id, relationship: 5.0, watch: false, labels: 0 };
+        for (id, _, _) in matches {
+            let id = u64::from(id);
+            change(ContactMutation::Add(contact(id)))?;
+            change(ContactMutation::EditRelationships(vec![id], 10.0))?;
+            assert!(matches!(change(ContactMutation::Block(vec![id])), Err(Error::NotFound)));
+        }
+        let saved = db.contact_bookmarks_snapshot(request)?.contacts;
+        assert_eq!(saved.iter().map(|c| (c.id as i64, c.relationship)).collect::<Vec<_>>(), [(corp, 10.0), (alliance, 10.0)]);
+        assert!(matches!(change(ContactMutation::Add(contact(alliance as u64 + 1))), Err(Error::NotFound)));
+        Ok(())
+    }
 
     #[test]
     fn directional_contacts_blocks_and_failed_fence_are_atomic() -> Result<()> {

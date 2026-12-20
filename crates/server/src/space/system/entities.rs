@@ -2,6 +2,8 @@
 //! the same paths that player commands drive.
 use super::{Action, Owner, Seat, SeatEntry, SystemTask, Timer, id, law::{NPC_WARP_FACTOR, SECOND}, police::CUSTOMS_POST, surface_distance};
 use super::super::{npc::{CAPTAIN, COMMANDER, CONCORD, NpcType}, statics::FixedSlim};
+use super::losses::Cause;
+use crucysian_storage::missions::Installations;
 use crate::space::combat::{activation::{REPEAT_FOREVER, ticks}, targeting::Lock};
 use anyhow::{Context, Result};
 use crucysian_domain::ids::{MAX_GATE_PATROLS, gate_patrol_id, next_transient_id};
@@ -40,6 +42,8 @@ const GATE_ORBITS: [(f32, Vector); MAX_GATE_PATROLS] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Gm,
+    Mission { ticket:i64, room:usize, slot:u8, acquire:Option<u32>, orbit:Option<u32> },
+    Installation { ticket: i64, slot: u8 },
     Wave { character: u64 },
     Concord { character: u64 },
     Belt { belt: u64, slot: usize },
@@ -77,11 +81,12 @@ pub(super) struct Entity {
     leaving: bool,
     /// When each of its chancy effects may next be tried.
     tries: BTreeMap<u64, i64>,
-    /// Who landed the blow that destroyed it.
-    pub(super) killer: Option<i64>,
 }
 
 impl Entity {
+    fn active(&self) -> bool {
+        !matches!(self.kind, Kind::Installation { .. }) || !self.ty.profile.modules.is_empty()
+    }
     /// A gun or a ship that acts on the law where it stands.
     fn guards(&self) -> bool { matches!(self.kind, Kind::Sentry | Kind::GatePatrol { .. }) }
     fn concord_ship(&self) -> bool { self.slim.owner_id == CONCORD && self.kind != Kind::Sentry }
@@ -177,7 +182,7 @@ impl SystemTask {
         let across = (1.0 - z * z).max(0.0).sqrt() * distance;
         [center[0] + across * angle.cos(), center[1] + across * angle.sin(), center[2] + z * distance]
     }
-    fn install_entity(
+    pub(super) fn install_entity(
         &mut self, ball: i64, owner: u64, ty: Arc<NpcType>, kind: Kind, home: Vector, assigned: Option<i64>,
     ) -> Result<()> {
         // The client sees the hull as the module (00578:75, 00391:64,
@@ -200,9 +205,11 @@ impl SystemTask {
         self.combat.seats.insert(ball, seat);
         self.entities.by_ball.insert(ball, Entity {
             slim, kind, ty, home, assigned, recent: VecDeque::new(), target: None,
-            targeted_at: 0, timer: None, returning: false, leaving: false, tries: BTreeMap::new(), killer: None,
+            targeted_at: 0, timer: None, returning: false, leaving: false, tries: BTreeMap::new(),
         });
-        if let Some(bubble) = self.park.bubble_of(ball) { self.entities.by_bubble.entry(bubble).or_default().insert(ball); }
+        if self.entities.by_ball[&ball].active() && let Some(bubble) = self.park.bubble_of(ball) {
+            self.entities.by_bubble.entry(bubble).or_default().insert(ball);
+        }
         if matches!(kind, Kind::Gm | Kind::Wave { .. }) { self.entities.gm_count += 1; }
         Ok(())
     }
@@ -222,7 +229,7 @@ impl SystemTask {
         }
         if let Some(point) = landing {
             if let Err(error) = self.park.entity_warp_in(ball, point, NPC_WARP_FACTOR) {
-                self.remove_entity(ball, false);
+                self.remove_entity(ball, None);
                 return Err(error.into());
             }
             self.entities.warps.push((ball, point));
@@ -231,7 +238,7 @@ impl SystemTask {
         Ok(ball)
     }
     pub(super) fn wake_entity(&mut self, ball: i64) {
-        if self.entities.by_ball.contains_key(&ball) { self.entities.wakes.insert(ball); }
+        if self.entities.by_ball.get(&ball).is_some_and(Entity::active) { self.entities.wakes.insert(ball); }
     }
     /// A pilot here has broken the law: the grid's sentry guns and CONCORD watch look.
     pub(super) fn wake_guards(&mut self, pilot: i64) {
@@ -261,7 +268,7 @@ impl SystemTask {
     pub(super) fn entity_transitions(&mut self, transitions: &[(i64, Option<u64>, Option<u64>)]) {
         // Install all of this wake's membership changes before waking any AI.
         for &(ball, from, to) in transitions {
-            if !self.entities.by_ball.contains_key(&ball) { continue; }
+            if !self.entities.by_ball.get(&ball).is_some_and(Entity::active) { continue; }
             if let Some(from) = from { self.unplace_entity(ball, from); }
             if let Some(to) = to { self.entities.by_bubble.entry(to).or_default().insert(ball); }
             self.wake_entity(ball);
@@ -314,6 +321,7 @@ impl SystemTask {
             Kind::Concord { .. } => (!pod && self.quarry(entity.kind) == Some(target)).then_some(dist),
             Kind::Hunter { .. } => (!pod && (self.quarry(entity.kind) == Some(target) || entity.recent.contains(&target))).then_some(dist),
             Kind::Sentry => (dist <= self.npc_settings.sentry_range.powi(2) && self.wanted(entity, target)).then_some(dist),
+            Kind::Installation { .. } => (!pod && dist <= entity.ty.acquire.powi(2)).then_some(dist),
             _ => (!(pod && entity.ty.pirate)).then_some(dist),
         }
     }
@@ -359,7 +367,14 @@ impl SystemTask {
         if let Some(target) = entity.recent.iter().rev().copied().find(|id| usable(*id)) { return Some(target); }
         if entity.kind != Kind::Sentry && let Some(target) = entity.target.filter(|id| usable(*id)) { return Some(target); }
         let bubble = self.park.bubble_of(ball)?;
-        let limit = if entity.kind == Kind::Sentry { self.npc_settings.sentry_range } else { entity.ty.acquire };
+        let limit = match entity.kind {
+            Kind::Sentry => self.npc_settings.sentry_range,
+            // A guard radius belongs to the scenery anchor, not necessarily
+            // to the ship chosen for it. The outpost in Angel Extravaganza
+            // guards 10 km, while a Gist General can engage out to 77 km.
+            Kind::Mission { acquire: Some(range), .. } => entity.ty.acquire.max(f64::from(range)),
+            _ => entity.ty.acquire,
+        };
         self.park.bubble_members(bubble).filter_map(|target| {
             self.candidate(ball, entity, target).filter(|d| *d <= limit * limit).map(|d| (d, target))
         }).min_by(|(a, aid), (b, bid)| a.total_cmp(b).then(aid.cmp(bid))).map(|(_, id)| id)
@@ -381,8 +396,11 @@ impl SystemTask {
         if let Some(target) = target {
             self.entities.engaging.entry(target).or_default().insert(ball);
             let entity = &self.entities.by_ball[&ball];
-            if entity.kind != Kind::Sentry {
-                let range = entity.ty.orbit;
+            if !entity.ty.stationary {
+                let range = match entity.kind {
+                    Kind::Mission{orbit:Some(range),..} if range>0 => range as f32,
+                    _=>entity.ty.orbit,
+                };
                 let fraction = self.entity_pace(ball, target);
                 if self.park.orbit(ball, target, range).is_ok() && self.park.set_speed_fraction(ball, fraction).is_ok() {
                     self.broadcast(&self.pilots_seeing(ball), &[Action::SetSpeedFraction { id: ball, fraction }, Action::Orbit { id: ball, target, range }]);
@@ -396,7 +414,7 @@ impl SystemTask {
         if matches!(entity.kind, Kind::GatePatrol { .. }) && idle && !self.any_criminal() && !self.any_hunt() { return; }
         if entity.leaving {
             if self.pilots_seeing(ball).is_empty() {
-                self.remove_entity(ball, false);
+                self.remove_entity(ball, None);
                 self.route_bubbles(Vec::new());
             } else { self.schedule_entity(ball); }
             return;
@@ -415,9 +433,11 @@ impl SystemTask {
             let watch = entity.guards() && self.park.bubble_of(ball).is_some_and(|bubble| {
                 self.park.bubble_members(bubble).any(|pilot| self.wanted(entity, pilot))
             });
+            let watching_mission = matches!(entity.kind, Kind::Mission { .. } | Kind::Installation { .. }) && self.park.bubble_of(ball)
+                .is_some_and(|b| self.park.bubble_members(b).any(|v| self.ships.contains_key(&(v as u64))));
             if let Some(quarry) = self.quarry(entity.kind) { self.pursue(ball, quarry); }
             self.return_entity(ball);
-            if watch { self.schedule_entity(ball); }
+            if watch || watching_mission { self.schedule_entity(ball); }
             return;
         };
         match self.combat.seats.get(&ball).and_then(|s| s.locks.get(&target)) {
@@ -464,7 +484,7 @@ impl SystemTask {
     }
     /// Keep an orbiting entity at its pace as its target moves away or closes in.
     fn pace_entity(&mut self, ball: i64, target: i64) {
-        if self.entities.by_ball.get(&ball).is_none_or(|e| e.kind == Kind::Sentry) { return; }
+        if self.entities.by_ball.get(&ball).is_none_or(|e| e.ty.stationary) { return; }
         let fraction = self.entity_pace(ball, target);
         let Some(body) = self.park.ball(ball) else { return };
         if !matches!(body.mode, Mode::Orbit { .. }) || body.speed_fraction == fraction { return; }
@@ -487,7 +507,7 @@ impl SystemTask {
     }
     fn return_entity(&mut self, ball: i64) {
         let Some(entity) = self.entities.by_ball.get_mut(&ball) else { return };
-        if matches!(entity.kind, Kind::Sentry | Kind::Concord { .. } | Kind::Hunter { .. }) { return; }
+        if entity.ty.stationary || matches!(entity.kind, Kind::Concord { .. } | Kind::Hunter { .. }) { return; }
         if let Kind::GatePatrol { gate, post } = entity.kind {
             if entity.returning { return; }
             entity.returning = true;
@@ -536,6 +556,8 @@ impl SystemTask {
     /// landed it; the bounty sweep pays it later.
     pub(super) fn award_bounty(&mut self, target: i64, attacker: i64) {
         let Some(entity) = self.entities.by_ball.get(&target) else { return };
+        // A mission kill and its bounty use one durable receipt.
+        if matches!(entity.kind, Kind::Mission{..} | Kind::Installation { .. }) {return;}
         let (type_id, amount_minor) = (entity.ty.id, entity.ty.bounty_minor);
         if amount_minor <= 0 { return; }
         let Some(character_id) = self.pilot_character(attacker) else { return };
@@ -543,13 +565,9 @@ impl SystemTask {
             return;
         };
         let kill = BountyKill { character_id, solar_system_id: self.statics.system_id(), type_id, amount_minor, now_filetime };
-        if !self.profiles.record_bounty(kill) { self.pending_bounties.push(kill); }
+        self.record_event(crucysian_storage::space_events::SpaceEvent::Bounty(kill));
     }
-    pub(super) fn retry_bounties(&mut self) {
-        let work = &self.profiles;
-        self.pending_bounties.retain(|kill| !work.record_bounty(*kill));
-    }
-    pub(super) fn remove_entity(&mut self, ball: i64, destroyed: bool) {
+    pub(super) fn remove_entity(&mut self, ball: i64, cause: Option<Cause>) {
         let Some(entity) = self.entities.by_ball.remove(&ball) else { return };
         if let Some(bubble) = self.park.bubble_of(ball) { self.unplace_entity(ball, bubble); }
         if let Some(target) = entity.target { forget(&mut self.entities.engaging, target, ball); }
@@ -560,18 +578,26 @@ impl SystemTask {
         self.combat.seats.remove(&ball);
         let position = self.park.remove(ball).map(|body| body.position);
         if matches!(entity.kind, Kind::Gm | Kind::Wave { .. }) { self.entities.gm_count -= 1; }
-        if destroyed && let Some(position) = position { self.npc_wreck(ball, position, &entity.ty, entity.slim.owner_id, entity.killer); }
+        if matches!(entity.kind, Kind::Installation { .. }) {
+            self.encounters.scenery.remove(&ball);
+        }
+        if let Some(cause) = cause {
+            self.mission_destruction(ball, entity.kind, cause, &entity.ty);
+            if let Some(position) = position {
+                self.npc_wreck(ball, position, &entity.ty, entity.slim.owner_id, cause);
+            }
+        }
         match entity.kind {
             Kind::Concord { character } => self.concord_removed(character, ball),
             Kind::Hunter { character } => self.hunter_removed(character, ball),
-            Kind::Wave { character } if destroyed => self.wave_kill(character, ball),
+            Kind::Wave { character } if cause.is_some() => self.wave_kill(character, ball),
             Kind::Belt { belt, slot } => self.belt_rat_removed(belt, slot, ball),
             _ => {}
         }
     }
-    fn check_spawn_capacity(&self, count: usize) -> Result<(), &'static str> {
+    pub(super) fn check_spawn_capacity(&self, count: usize) -> Result<(), &'static str> {
         let reserved = self.entities.pending_spawn.as_ref().map_or(0, |pending| pending.remaining.len());
-        if count == 0 || self.entities.gm_count.saturating_add(reserved).saturating_add(count) > self.npc_settings.system_max {
+        if count == 0 || self.entities.gm_count.saturating_add(self.encounters.reserved).saturating_add(reserved).saturating_add(count) > self.npc_settings.system_max {
             return Err("This system has reached its NPC limit.");
         }
         Ok(())
@@ -597,7 +623,7 @@ impl SystemTask {
             match self.add_entity(ty, kind, position, warp.then_some(home), Some(id(ship))) {
                 Ok(ball) => placed.push(ball),
                 Err(error) => {
-                    for ball in placed { self.remove_entity(ball, false); }
+                    for ball in placed { self.remove_entity(ball, None); }
                     eprintln!("space: NPC spawn refused: {error:#}");
                     self.route_bubbles(Vec::new());
                     return Err("The system could not place these NPCs.");
@@ -665,33 +691,51 @@ impl SystemTask {
             self.entities.pending_spawn = Some(pending);
         }
     }
-    fn clear_grid(&mut self, ship: u64, destroy: bool) -> usize {
+    /// Snapshot the system owner's live entities before the first explosion.
+    /// Queued ships and reinforcements are separate, later spawn events.
+    /// Players (including headless local players) never enter either registry.
+    fn nuke_system(&mut self, ship: u64) -> usize {
+        let pilot = &self.ships[&ship].slim;
+        let cause = Cause::Nuke { character: pilot.character_id, corporation: pilot.corporation_id };
+        let mut live = self.entities.by_ball.keys().chain(self.dummies.keys())
+            .copied().filter(|ball| self.combat.seats.get(ball).is_some_and(|seat| !seat.dying)
+                && self.park.ball(*ball).is_some()).collect::<Vec<_>>();
+        live.sort_unstable();
+        let mut sites = BTreeMap::<i64, Installations>::new();
+        for &ball in &live {
+            if let Some(Kind::Installation { ticket, slot }) = self.entities.by_ball.get(&ball).map(|e| e.kind) {
+                sites.entry(ticket).or_default().insert(slot);
+            }
+            self.begin_loss(ball, cause);
+        }
+        for (ticket, hits) in sites {
+            self.destroy_installations(ticket, hits, None);
+        }
+        self.route_bubbles(Vec::new());
+        live.len()
+    }
+    fn clear_grid(&mut self, ship: u64) -> usize {
         let Some(bubble) = self.park.bubble_of(id(ship)) else { return 0 };
+        let Some(pilot) = self.ships.get(&ship).map(|s| s.slim.character_id) else { return 0 };
         if self.entities.pending_spawn.as_ref().is_some_and(|spawn| spawn.ship == ship)
             && let Some(spawn) = self.entities.pending_spawn.take()
         {
             let _ = spawn.reply.send(Ok(format!("Spawned {} NPCs before clearing the grid.", spawn.placed)));
         }
         let balls = self.park.bubble_members(bubble).filter(|ball| {
-            self.dummies.contains_key(ball) || self.entities.by_ball.get(ball).is_some_and(|e| match e.kind {
-                Kind::Gm | Kind::Wave { .. } => true,
-                Kind::Sentry | Kind::Belt { .. } | Kind::Hunter { .. } => destroy,
-                Kind::GatePatrol { .. } | Kind::Concord { .. } => false,
-            })
+            self.dummies.contains_key(ball) || self.entities.by_ball.get(ball)
+                .is_some_and(|e| matches!(e.kind, Kind::Gm | Kind::Wave { .. }))
         }).collect::<Vec<_>>();
-        if !destroy {
-            if let Some(pilot) = self.ships.get(&ship) { self.entities.waves.remove(&pilot.slim.character_id); }
-            for ball in &balls {
-                if let Some(Kind::Wave { character }) = self.entities.by_ball.get(ball).map(|e| e.kind) { self.entities.waves.remove(&character); }
-            }
+        self.entities.waves.remove(&pilot);
+        for ball in &balls {
+            if let Some(Kind::Wave { character }) = self.entities.by_ball.get(ball).map(|e| e.kind) { self.entities.waves.remove(&character); }
         }
         for &ball in &balls {
-            if destroy { self.begin_loss(ball, false); }
-            else if self.dummies.remove(&ball).is_some() {
+            if self.dummies.remove(&ball).is_some() {
                 self.forget_targeting(ball);
                 self.combat.seats.remove(&ball);
                 self.park.remove(ball);
-            } else { self.remove_entity(ball, false); }
+            } else { self.remove_entity(ball, None); }
         }
         self.route_bubbles(Vec::new());
         balls.len()
@@ -734,7 +778,7 @@ impl SystemTask {
             }
             Operation::Waves(stages) => Ok(format!("Started the first wave with {} NPCs.", self.begin_waves(character, ship, stages)?)),
             Operation::Concord => { self.test_concord(ship)?; Ok("CONCORD response requested.".to_owned()) }
-            Operation::Clear => Ok(format!("Cleared {} NPCs and dummies.", self.clear_grid(ship, false))),
+            Operation::Clear => Ok(format!("Cleared {} NPCs and dummies.", self.clear_grid(ship))),
             Operation::ClearWrecks => {
                 let (cleared, retiring) = self.clear_wrecks(ship);
                 Ok(if retiring == 0 {
@@ -743,12 +787,12 @@ impl SystemTask {
                     format!("Destroyed {cleared} wrecks. Clearing {retiring} stored wrecks and their contents.")
                 })
             }
-            Operation::Nuke => Ok(format!("Destroyed {} NPCs and dummies.", self.clear_grid(ship, true))),
+            Operation::Nuke => Ok(format!("Destroyed {} NPCs, installations and dummies across this solar system. Their wrecks are yours.", self.nuke_system(ship))),
             Operation::Teleport(target) => self.teleport_gm(ship, target),
             Operation::Speed(scale) => self.speed_gm(ship, scale),
             Operation::Boom => {
                 self.gm_destruction_message(ship);
-                self.begin_loss(id(ship), false);
+                self.begin_loss(id(ship), Cause::Other);
                 Ok("Self-destruct initiated.".to_owned())
             }
         }

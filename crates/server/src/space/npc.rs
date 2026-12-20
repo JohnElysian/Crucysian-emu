@@ -3,7 +3,7 @@ use super::{combat::{CombatProfile, HullProfile, heat::ModuleHeat, profile::{sel
 use crate::dogma_service::{self as dogma, CatalogBundle, EnvironmentItem, activation::{Compiled, EffectProgram, Event, compile_activation}};
 use anyhow::{Context, Result, ensure};
 use crucysian_domain::text::name_key;
-use crucysian_storage::{Storage, customs::Forbidden, space::NpcTypeRow, space_cargo::JETCAN_TYPE};
+use crucysian_storage::{Storage, customs::Forbidden, space::NpcTypeRow};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -41,6 +41,8 @@ pub(super) const WEB: u32 = 3714;
 pub(super) const DRAIN: u32 = 1872;
 /// `entityTargetJam`: a pirate's ECM.
 pub(super) const ENTITY_JAM: u32 = 1871;
+/// Build 360229 only displays an entity as hostile at 1 or higher (00433:1716).
+const ENTITY_BRACKET_COLOUR: u32 = 798;
 /// A pirate's electronic warfare and its own repairs, with the attribute that says how
 /// likely each is to be used once per its own cycle time (`npcUsageChanceAttributeID`
 /// and `npcActivationChanceAttributeID`, cache 800005). A repair's is the chance that it
@@ -78,6 +80,7 @@ const FACTION_LOSS: u32 = 562;
 const WRECK_GROUP: u32 = 186;
 const ACCESS_DIFFICULTY: u32 = 901;
 const SENTRY_GROUP: u32 = 99;
+use crate::missions::catalog::{DEFENCE_GROUP, installation_group};
 const TURRET: u32 = 10;
 pub(super) const ENTITY_LAUNCHER: u32 = 569;
 const ENTITY_MISSILE: u32 = 507;
@@ -129,7 +132,7 @@ pub(super) struct NpcType {
     pub acquire: f64,
     pub profile: CombatProfile,
     pub wreck: DebrisType,
-    pub sentry: bool,
+    pub stationary: bool,
     /// How likely each of its effects is to be used per its own cycle time; one not
     /// here always is.
     pub chances: BTreeMap<u32, f64>,
@@ -158,6 +161,7 @@ pub(super) struct NpcCatalog {
     types: BTreeMap<u32, Arc<NpcType>>,
     names: Vec<(u32, String, String)>,
     pub pirates: Vec<Arc<NpcType>>,
+    encounter_ships: BTreeMap<(&'static str,usize),Vec<Arc<NpcType>>>,
     pub belt_rats: BTreeMap<&'static str, Vec<Arc<NpcType>>>,
     pub faction_owners: BTreeMap<u64, u64>,
     pub forces: BTreeMap<u64, Forces>,
@@ -165,7 +169,6 @@ pub(super) struct NpcCatalog {
     contraband: BTreeMap<u64, Arc<Forbidden>>,
     /// What salvaging each wreck type is like, and the container its contents stay in.
     pub salvage: BTreeMap<u32, Salvage>,
-    pub jetcan: DebrisType,
 }
 
 /// An entity's cruise speed as a fraction of its full speed, in (0, 1].
@@ -315,18 +318,20 @@ impl NpcCatalog {
         for (name, wreck) in &wrecks {
             catalog.salvage.insert(*wreck, drops.salvage(name, value(catalogs, *wreck, ACCESS_DIFFICULTY)?));
         }
-        catalog.jetcan = DebrisType { type_id: JETCAN_TYPE as u32, radius: catalogs.types.columns(JETCAN_TYPE)?.radius as f32 };
         let mut skipped = 0;
         let mut missing_weapons = 0;
         for row in rows {
-            let sentry = row.group == SENTRY_GROUP;
             let speed = value(catalogs, row.id, dogma::MAX_VELOCITY_ATTRIBUTE)?;
-            if !sentry && (!row.graphic || speed <= 0.0) { continue; }
+            // The sentry group also contains a mobile carrier (27765).
+            // Preserve its movement and the GM ship catalog.
+            let installation = installation_group(row.group) && speed <= 0.0;
+            let stationary = row.group == SENTRY_GROUP || installation;
+            if !stationary && (!row.graphic || speed <= 0.0) { continue; }
             let effects = catalogs.dogma.effects_for_type(row.id)?;
-            if !effects.iter().any(|effect| matches!(effect.effect_id, TURRET | ENTITY_LAUNCHER)) { continue; }
+            if !installation && !effects.iter().any(|effect| matches!(effect.effect_id, TURRET | ENTITY_LAUNCHER)) { continue; }
             let build = (|| -> Result<NpcType> {
                 let columns = catalogs.types.columns(u64::from(row.id))?;
-                ensure!(columns.radius > 0.0 && (sentry || columns.mass > 0.0), "invalid entity geometry");
+                ensure!(columns.radius > 0.0 && (stationary || columns.mass > 0.0), "invalid entity geometry");
                 let group = name_key(&row.group_name);
                 let faction = PIRATE_FACTIONS.into_iter().find(|name| group.contains(&name_key(name)));
                 let owner = if row.group == CONCORD_GROUP { Some(CONCORD) } else {
@@ -344,6 +349,11 @@ impl NpcCatalog {
                 let mut modules = BTreeMap::new();
                 let mut chances = BTreeMap::new();
                 for effect in effects.iter().map(|effect| effect.effect_id) {
+                    if installation && row.group != DEFENCE_GROUP { continue; }
+                    // Battery profiles also list a dummy targetAttack with
+                    // no damage. Never start its empty, hours-long cycle.
+                    if row.group == DEFENCE_GROUP && effect == TURRET
+                        && damage(catalogs, row.id, 1.0)?.iter().all(|v| *v == 0.0) { continue; }
                     let weapon = matches!(effect, TURRET | ENTITY_LAUNCHER);
                     if !weapon && keeps_law(row.group) {
                         if !matches!(effect, JAM | SCRAM | WEB | DRAIN) { continue; }
@@ -375,7 +385,8 @@ impl NpcCatalog {
                     })
                 })?;
                 if row.group == CONCORD_GROUP { hull.scan_resolution = hull.scan_resolution.max(CONCORD_SCAN_RESOLUTION); }
-                let acquire = read(ATTACK_RANGE)?.max(if sentry { reach } else { 0.0 });
+                let range = read(ATTACK_RANGE)?;
+                let acquire = if stationary && range <= 0.0 { reach } else { range };
                 hull.max_target_range = hull.max_target_range.max(acquire).max(reach).max(1.0);
                 let orbit = read(FLY_RANGE)?;
                 let orbit = if orbit <= 0.0 { 500.0 } else { orbit };
@@ -404,14 +415,14 @@ impl NpcCatalog {
                     agility: match read(dogma::AGILITY_ATTRIBUTE)? { v if v > 0.0 => v as f32, _ => 1.0 },
                     cruise: cruise_fraction(read(CRUISE_SPEED)?, speed),
                     chase: read(CHASE_DISTANCE)?.max(0.0) as f32,
-                    orbit: orbit as f32, acquire, profile, wreck, sentry, chances, loot,
+                    orbit: orbit as f32, acquire, profile, wreck, stationary, chances, loot,
                     bounty_minor: bounty_minor(read(KILL_BOUNTY)?),
                     scan_chance: read(SCAN_CHANCE)?, detection: read(DETECTION_CHANCE)?, faction_loss: read(FACTION_LOSS)?,
                 })
             })();
             let ty = match build {
                 Ok(ty) => Arc::new(ty),
-                Err(error) if sentry || matches!(row.id, OFFICER | CAPTAIN | COMMANDER) => return Err(error.context(format!("required entity {}", row.id))),
+                Err(error) if row.group == SENTRY_GROUP || matches!(row.id, OFFICER | CAPTAIN | COMMANDER) => return Err(error.context(format!("required entity {}", row.id))),
                 Err(_) => { skipped += 1; continue; }
             };
             if ty.asteroid && let Some(faction) = ty.faction {
@@ -420,9 +431,18 @@ impl NpcCatalog {
                     catalog.belt_rats.entry(faction).or_default().push(Arc::clone(&ty));
                 }
             }
-            if !ty.sentry {
+            if !ty.stationary {
                 catalog.names.push((ty.id, ty.name.clone(), name_key(&ty.name)));
-                if ty.pirate && ty.profile.modules.values().any(|m| m.charge.as_ref().is_some_and(|c| c.damage.iter().any(|v| *v > 0.0))) {
+                // Some armed story actors, including the Guristas Battleship
+                // Vessel, have a bounty but a neutral overview bracket. Keep
+                // their actual type available outside hostile spawn pools.
+                if ty.pirate && value(catalogs, ty.id, ENTITY_BRACKET_COLOUR)? >= 1.0
+                    && ty.profile.modules.values().any(|m| m.charge.as_ref().is_some_and(|c| c.damage.iter().any(|v| *v > 0.0))) {
+                    let group=name_key(&row.group_name);
+                    if let Some(faction)=ty.faction && group.starts_with("deadspace ") && ty.bounty_minor>0
+                        && !["commander","officer","hauler","overseer","structure"].iter().any(|s|group.contains(s)) {
+                        catalog.encounter_ships.entry((faction,ty.tier)).or_default().push(Arc::clone(&ty));
+                    }
                     catalog.pirates.push(Arc::clone(&ty));
                 }
             }
@@ -433,6 +453,9 @@ impl NpcCatalog {
         }
         for id in [1194, 3739, 3740, 3741, 3742, 3743] {
             ensure!(catalog.types.get(&id).is_some_and(|ty| ty.profile.modules.contains_key(&u64::from(TURRET))), "required gate sentry weapon {id} missing");
+        }
+        for ships in catalog.encounter_ships.values_mut(){
+            ships.sort_by_key(|ship|(ship.bounty_minor,ship.id));
         }
         catalog.contraband = storage.contraband()?;
         catalog.raise_forces();
@@ -459,6 +482,18 @@ impl NpcCatalog {
     pub(super) fn forbidden(&self, faction: u64) -> Option<&Arc<Forbidden>> { self.contraband.get(&faction) }
 
     pub(super) fn get(&self, id: u32) -> Option<Arc<NpcType>> { self.types.get(&id).cloned() }
+    pub(super) fn encounter_type(&self, faction:&'static str, tier:usize, level:u8, seed:u64)->Option<Arc<NpcType>>{
+        let ceiling=[12_000i64,65_000,210_000,925_000,1_600_000][usize::from(level-1)]*100;
+        for rank in (0..=tier).rev(){
+            if let Some(pool)=self.encounter_ships.get(&(faction,rank)){
+                let n=pool.partition_point(|t|t.bounty_minor<=ceiling);
+                if n>0{return Some(Arc::clone(&pool[seed as usize%n]))}
+            }
+        }
+        let mut matching=self.belt_rats.get(faction)?.iter().filter(|t|t.tier<=tier&&t.bounty_minor>0&&t.bounty_minor<=ceiling);
+        let count=matching.clone().count();
+        matching.nth(seed as usize%count.max(1)).cloned()
+    }
     #[cfg(test)]
     pub(super) fn insert_fixture(&mut self, ty: Arc<NpcType>) { self.types.insert(ty.id, ty); }
     #[cfg(test)]
@@ -480,8 +515,32 @@ impl NpcCatalog {
 }
 
 #[cfg(test)]
-pub(crate) fn verify_real_catalog(storage: &Storage, catalogs: &CatalogBundle) -> Result<()> {
+pub(crate) fn verify_real_catalog(storage: &Storage, catalogs: &CatalogBundle, missions: &crate::missions::catalog::Catalog) -> Result<()> {
     let catalog = NpcCatalog::load(storage, catalogs)?;
+    assert_eq!(value(catalogs, 32385, ENTITY_BRACKET_COLOUR)?, 0.0);
+    assert!(catalog.get(32385).is_some());
+    for ship in catalog.pirates.iter().chain(catalog.encounter_ships.values().flatten()) {
+        ensure!(value(catalogs, ship.id, ENTITY_BRACKET_COLOUR)? >= 1.0,
+            "neutral overview bracket in hostile pool for {}", ship.id);
+    }
+    for (faction, faction_id) in PIRATE_FACTIONS.into_iter().zip([500011, 500012, 500010, 500019, 500020]) {
+        let owner = catalog.faction_owners.get(&faction_id).copied().context("no pirate owner")?;
+        let deadspace = catalog.encounter_ships.iter().filter(|((name, _), _)| *name == faction)
+            .flat_map(|(_, ships)| ships);
+        let belts = catalog.belt_rats.get(faction).into_iter().flatten();
+        for ship in deadspace.chain(belts) {
+            ensure!(ship.faction == Some(faction) && ship.owner == Some(owner),
+                "wrong faction or owner for {faction} ship {} ({})", ship.name, ship.id);
+        }
+        for (level,tiers) in [(1,&[0usize][..]),(2,&[0,1,2]),(3,&[1,2,3]),(4,&[2,3,4]),(5,&[3,4])] {
+            for &tier in tiers {
+                let t=catalog.encounter_type(faction,tier,level,37)
+                    .with_context(||format!("no {faction} mission ship for L{level} tier {tier}"))?;
+                ensure!(t.pirate && t.faction == Some(faction) && t.owner == Some(owner) && t.tier==tier && t.bounty_minor>0 && !t.profile.modules.is_empty(),
+                    "unexpected {faction} L{level} tier {tier} ship {} tier {} owner {:?}",t.id,t.tier,t.owner);
+            }
+        }
+    }
     let pirate = catalog.get(2370).context("Serpentis Initiate missing")?;
     assert_eq!(pirate.owner, Some(1_000_135));
     assert_eq!(pirate.orbit, 1375.0);
@@ -541,5 +600,6 @@ pub(crate) fn verify_real_catalog(storage: &Storage, catalogs: &CatalogBundle) -
     assert!(catalog.find("FON Frigate 1").is_some_and(|ty| ty.id == 23277));
     assert!(catalog.exact("FON Frigate 1"));
     assert_eq!(catalog.names.len(), 2995, "moving entity set was truncated");
+    super::system::tests::encounters::verify_installations(Arc::new(catalog), missions)?;
     Ok(())
 }

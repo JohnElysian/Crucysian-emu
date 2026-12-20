@@ -178,7 +178,7 @@ pub(super) fn aggression_change(system: u64, entries: &[(u64, Vec<crucysian_stor
 
 /// `OnStandingSet(fromID, toID, standing)`: the client keeps its own security status
 /// as CONCORD's standing to it (00063:33-54, 112-116).
-pub(super) fn standing_set(from: u64, character: u64, rating: f64) -> Graph {
+pub(crate) fn standing_set(from: u64, character: u64, rating: f64) -> Graph {
     let mut graph = Graph { root: 0, nodes: Vec::new() };
     let from = int(&mut graph, from);
     let to = int(&mut graph, character);
@@ -208,6 +208,15 @@ pub(super) fn self_destruct_message(message: &str, ship_type: u32, pilot: Option
 }
 
 pub(crate) fn fixed_slim(g: &mut Graph, slim: &FixedSlim, limits: Limits) -> Result<NodeId> {
+    fixed_slim_with_placement(g, slim, None, limits)
+}
+/// Only dungeon scenery needs this data. Keep ordinary fixed bodies compact.
+pub(crate) struct EncounterSlim {
+    pub fixed: FixedSlim,
+    pub gate_direction: Option<[f64; 3]>,
+    pub rotation: Option<[f64; 3]>,
+}
+fn fixed_slim_with_placement(g: &mut Graph, slim: &FixedSlim, placement: Option<&EncounterSlim>, limits: Limits) -> Result<NodeId> {
     let mut fields = Vec::with_capacity(6);
     for (name, value) in [
         (b"itemID".as_slice(), slim.item_id),
@@ -229,6 +238,17 @@ pub(crate) fn fixed_slim(g: &mut Graph, slim: &FixedSlim, limits: Limits) -> Res
         let k = key(g, b"jumps");
         let v = embed(g, &rowset(&JUMP_COLUMNS, vec![row], limits)?);
         fields.push((k, v));
+    }
+    if let Some(direction) = placement.and_then(|p| p.gate_direction) {
+        // WarpGate.Assemble calls SetStaticDirection (00139, 00745).
+        let xyz = direction.into_iter().map(|v| push(g, Value::Float(v))).collect();
+        fields.push((key(g, b"dunDirection"), push(g, Value::Tuple(xyz))));
+        // The gate effect reads this before playing its Activation animation.
+        fields.push((key(g, b"dunMusicUrl"), push(g, Value::None)));
+    } else if let Some(rotation) = placement.and_then(|p| p.rotation) {
+        // SetStaticRotation consumes the authored yaw/pitch/roll in degrees.
+        let angles = rotation.into_iter().map(|v| push(g, Value::Float(v))).collect();
+        fields.push((key(g, b"dunRotation"), push(g, Value::Tuple(angles))));
     }
     Ok(instance(g, b"foo.SlimItem", fields))
 }
@@ -636,6 +656,7 @@ pub(super) fn jump_out_arguments(ship: i64, gate: i64) -> Graph {
 pub(crate) enum SlimRef<'a> {
     Ship(&'a ShipSlim),
     Fixed(&'a FixedSlim),
+    Encounter(&'a EncounterSlim),
     Dummy(&'a DummySlim),
     Missile(&'a MissileSlim),
     Debris(&'a DebrisSlim),
@@ -659,6 +680,10 @@ fn view_slims(
         let (slim, item) = match view.slim {
             SlimRef::Ship(slim) => (ship_slim(g, slim), slim.item_id),
             SlimRef::Fixed(slim) => (fixed_slim(g, slim, limits)?, slim.item_id),
+            SlimRef::Encounter(prop) => (
+                fixed_slim_with_placement(g, &prop.fixed, Some(prop), limits)?,
+                prop.fixed.item_id,
+            ),
             SlimRef::Dummy(slim) => (dummy_slim(g, slim), slim.item_id),
             SlimRef::Missile(slim) => (missile_slim(g, slim), slim.item_id),
             SlimRef::Debris(slim) => (debris_slim(g, slim), slim.item_id),

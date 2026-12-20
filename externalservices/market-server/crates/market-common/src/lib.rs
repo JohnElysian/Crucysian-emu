@@ -773,6 +773,11 @@ pub fn now_rfc3339() -> String {
     .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+/// Format an authoritative transaction instant without sampling a second clock.
+pub fn rfc3339_at(unix_nanos: i128) -> Option<String> {
+    OffsetDateTime::from_unix_timestamp_nanos(unix_nanos).ok()?.format(&Rfc3339).ok()
+}
+
 pub fn round_isk(value: f64) -> f64 {
   (value * 100.0).round() / 100.0
 }
@@ -817,6 +822,40 @@ mod tests {
   use super::{seed_buy_order_id, seed_sell_order_id, try_decode_seed_buy_order_id};
 
   #[test]
+  fn one_book_matches_region_including_ties_empty_sides_and_expiries() -> rusqlite::Result<()> {
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch("
+      CREATE TABLE seed_stock(region_id,type_id,price,station_id,quantity);
+      CREATE TABLE seed_buy_orders(region_id,type_id,price,station_id,quantity);
+      CREATE TABLE market_orders(region_id,type_id,price,station_id,bid,state,vol_remaining,source);
+      CREATE TABLE market_region_revision(region_id PRIMARY KEY,revision);
+      CREATE TABLE market_book_revision(region_id,type_id,revision,PRIMARY KEY(region_id,type_id));
+      CREATE TABLE region_summaries(region_id, type_id, best_ask_price, total_ask_quantity,
+        best_ask_station_id, best_bid_price, total_bid_quantity, best_bid_station_id, updated_at,
+        PRIMARY KEY(region_id,type_id)) WITHOUT ROWID;
+      INSERT INTO seed_stock VALUES(1,2,17,31,7),(1,2,5,40,0),(1,2,17,81,1),(1,3,7,9,15),(2,2,1,1,1);
+      INSERT INTO seed_buy_orders VALUES(1,2,14,15,10),(1,2,18,19,0),(1,4,9,8,20);
+      INSERT INTO market_orders VALUES (1,2,17,29,0,'open',3,'player'),(1,2,14,21,1,'open',7,'player'),
+        (1,2,40,51,1,'open',100,'npc'),(1,2,1,8,0,'closed',20,'player'),(1,2,3,10,0,'open',0,'player'),
+        (1,5,42,27,1,'open',2,'player'),(1,6,19,5,0,'open',3,'player');
+    ")?;
+    db.execute(super::REGION_SUMMARY_INSERT_SQL, ["now"])?;
+    db.execute_batch("CREATE TEMP TABLE reference AS SELECT * FROM region_summaries")?;
+    for ty in 2..=7 {
+      super::rebuild_crucible_book(&db, 1, ty, "now")?;
+    }
+    for (a,b) in [("reference","region_summaries"),("region_summaries","reference")] {
+      let sql = format!("SELECT count(*) FROM (SELECT * FROM {a} EXCEPT SELECT * FROM {b})");
+      assert_eq!(db.query_row(&sql, [], |r| r.get::<_, i64>(0))?, 0);
+    }
+    db.execute("UPDATE market_orders SET state='closed' WHERE type_id=5", [])?;
+    super::rebuild_crucible_book(&db, 1, 5, "later")?;
+    assert_eq!(db.query_row("SELECT count(*) FROM region_summaries WHERE type_id=5", [], |r|r.get::<_,i64>(0))?, 0);
+    assert_eq!(db.query_row("SELECT revision FROM market_book_revision WHERE type_id=5", [], |r|r.get::<_,i64>(0))?, 2);
+    Ok(())
+  }
+
+  #[test]
   fn seed_order_ids_are_positive_and_distinct() {
     let sell_id = seed_sell_order_id(60_015_169, 263);
     let buy_id = seed_buy_order_id(60_015_169, 263);
@@ -849,14 +888,14 @@ pub fn rebuild_crucible_region(db: &rusqlite::Connection, region: u32, now: &str
 
 /// Refresh just the changed type inside the wallet and item settlement transaction.
 pub fn rebuild_crucible_book(db: &rusqlite::Connection, region: u32, type_id: u32, now: &str) -> rusqlite::Result<()> {
-    static BOOK_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        REGION_SUMMARY_INSERT_SQL
-            .replace("WHERE quantity > 0", "WHERE region_id=?2 AND type_id=?3 AND quantity > 0")
-            .replace("WHERE state = 'open'", "WHERE region_id=?2 AND type_id=?3 AND state = 'open'")
-    });
-    db.prepare_cached("DELETE FROM region_summaries WHERE region_id=?1 AND type_id=?2")?
-        .execute((region, type_id))?;
-    db.prepare_cached(&BOOK_SQL)?.execute((now, region, type_id))?;
+    // This is one known pair, so skip the whole-region grouping and joins.
+    // Resolve station ties with indexed price probes. Update an existing row
+    // in place unless the last order on both sides has actually disappeared.
+    const BOOK_SQL: &str = include_str!("../sql/book_summary_insert.sql");
+    if db.prepare_cached(BOOK_SQL)?.execute((now, region, type_id))? == 0 {
+        db.prepare_cached("DELETE FROM region_summaries WHERE region_id=?1 AND type_id=?2")?
+            .execute((region, type_id))?;
+    }
     db.prepare_cached("INSERT INTO market_region_revision VALUES(?1,1)
         ON CONFLICT(region_id) DO UPDATE SET revision=revision+1")?.execute([region])?;
     db.prepare_cached("INSERT INTO market_book_revision VALUES(?1,?2,1)

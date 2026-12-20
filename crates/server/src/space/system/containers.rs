@@ -1,5 +1,5 @@
 //! What stands in a system after a loss or a jettison: one
-//! map of debris, each with its slim, and for a player wreck or a jetcan its
+//! map of debris, each with its slim, and for a stored wreck or a jetcan its
 //! container state (owner, corporation, abandoned, expiry). Storage
 //! (`space_cargo.rs`) is the authority; this is the system's view of it, kept
 //! current by commands sent after each commit, never read in a tick.
@@ -12,7 +12,7 @@ use crucysian_simulation::recharge::SimTime100ns;
 use crucysian_simulation::destiny::{Ball, Vector};
 use crucysian_storage::{
     item_moves::SpaceCustody,
-    space_cargo::{ContainerKind, LootPermit, LootedWreck, SpaceContainer, loot_permit},
+    space_cargo::{ContainerKind, LootPermit, SpaceContainer, loot_permit},
 };
 use std::collections::BTreeSet;
 
@@ -39,9 +39,6 @@ pub(crate) enum Reach {
     /// An empty NPC wreck in range: a transient ball, no item, that holds
     /// nothing; its facts are what the pilot sees of it.
     Transient { type_id: u32, owner: u64 },
-    /// An NPC wreck in range with loot in it, which storage does not have yet
-    /// (`Command::Unopened`).
-    Unopened,
     /// Not while the ship is cloaked.
     Cloaked,
 }
@@ -88,12 +85,9 @@ impl Budget {
 pub(crate) struct Debris {
     pub slim: DebrisSlim,
     pub container: Option<ContainerState>,
-    /// What an NPC wreck holds until a pilot first reaches into it. Most are never
-    /// opened, so storage has only those that are.
-    pub unopened: Option<Box<LootedWreck>>,
 }
 
-/// A player wreck's, jetcan's or corpse's state in its system.
+/// A stored wreck's, jetcan's or corpse's state in its system.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ContainerState {
     pub kind: ContainerKind,
@@ -161,8 +155,6 @@ impl SystemTask {
             let distance = surface_distance(ship, body.position, f64::from(body.radius));
             if distance > CARGO_TRANSFER_RANGE + SYNC_TICKS * f64::from(ship.max_velocity) {
                 Reach::TooFar(distance)
-            } else if debris.unopened.is_some() {
-                Reach::Unopened
             } else if debris.container.is_none() {
                 Reach::Transient { type_id: debris.slim.type_id, owner: debris.slim.owner_id }
             } else {
@@ -209,32 +201,16 @@ impl SystemTask {
 
     /// `CheckLootRightExceptions` (a reconstruction: the client does not
     /// say what "exceptions" covers): true unless a take would be a theft. A
-    /// transient NPC wreck is no one's to steal from; a container not here, false.
+    /// transient wreck can still belong to its killer even without cargo.
     pub(super) fn loot_right(&self, character: u64, corporation: u64, container: u64) -> bool {
         let Some(debris) = self.debris.get(&id(container)) else { return false };
-        let permit = match (&debris.container, &debris.unopened) {
-            (Some(state), _) => loot_permit(state.owner, state.corporation, state.abandoned, character, corporation),
-            (None, Some(wreck)) => wreck.container.permit(character, corporation),
-            (None, None) => return true,
+        let Some(state) = debris.container else {
+            return debris.slim.corporation_id.is_none_or(|corp| {
+                !matches!(loot_permit(debris.slim.owner_id, corp, false, character, corporation), LootPermit::Theft { .. })
+            });
         };
+        let permit = loot_permit(state.owner, state.corporation, state.abandoned, character, corporation);
         !matches!(permit, LootPermit::Theft { .. })
-    }
-
-    /// The wrecks among these that storage does not have yet.
-    pub(super) fn unopened(&self, containers: &[u64]) -> Vec<LootedWreck> {
-        containers.iter().filter_map(|&container| self.debris.get(&id(container))?.unopened.as_deref().cloned()).collect()
-    }
-
-    /// Storage has these wrecks now: they are containers like any other.
-    pub(super) fn opened(&mut self, wrecks: &[SpaceContainer]) {
-        for row in wrecks {
-            let ball = id(row.item_id);
-            let Some(debris) = self.debris.get_mut(&ball) else { continue };
-            if debris.unopened.take().is_none() { continue; }
-            debris.container = Some(ContainerState::standing(row));
-            self.containers.added(&self.debris[&ball]);
-            self.schedule_expiry(ball);
-        }
     }
 
     /// Committed abandons: each container's `lootRights` gains None,

@@ -583,15 +583,10 @@ pub fn validate_remap(attributes: TrainingAttributes) -> Result<(), SkillRejecti
     Ok(())
 }
 
-pub fn training_end(
-    start: u64,
-    from_sp: f64,
-    target_sp: u64,
-    spm: f64,
-) -> Result<u64, SkillPolicyError> {
-    if start == 0
-        || start > i64::MAX as u64
-        || !from_sp.is_finite()
+/// Unrounded duration for the queue's start window. Only actual completion
+/// timestamps are rounded up to the next representable FILETIME tick.
+pub fn training_ticks(from_sp: f64, target_sp: u64, spm: f64) -> Result<f64, SkillPolicyError> {
+    if !from_sp.is_finite()
         || from_sp < 0.0
         || from_sp >= target_sp as f64
         || target_sp > MAX_EXACT_SP
@@ -600,10 +595,25 @@ pub fn training_end(
     {
         return Err(SkillPolicyError("invalid training interval"));
     }
-    let ticks = ((target_sp as f64 - from_sp) / spm * FILETIME_MINUTE as f64).ceil();
-    if !ticks.is_finite() || ticks < 1.0 || ticks >= i64::MAX as f64 {
+    // Preserve the operation order of persisted training intervals. Their
+    // rounded completion times are verified against this calculation on load.
+    let ticks = (target_sp as f64 - from_sp) / spm * FILETIME_MINUTE as f64;
+    if !ticks.is_finite() || ticks <= 0.0 || ticks >= i64::MAX as f64 {
         return Err(SkillPolicyError("training interval overflow"));
     }
+    Ok(ticks)
+}
+
+pub fn training_end(
+    start: u64,
+    from_sp: f64,
+    target_sp: u64,
+    spm: f64,
+) -> Result<u64, SkillPolicyError> {
+    if start == 0 || start > i64::MAX as u64 {
+        return Err(SkillPolicyError("invalid training interval"));
+    }
+    let ticks = training_ticks(from_sp, target_sp, spm)?.ceil();
     start
         .checked_add(ticks as u64)
         .filter(|end| *end <= i64::MAX as u64)

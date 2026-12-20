@@ -109,7 +109,7 @@ impl Storage {
             let flag = i64::from(request.hold_flag);
             let used = item_moves::used_volume_at(&tx, ship, flag)?;
             let free = (request.hold_capacity - used).max(0.0);
-            let fit = whole_units(free, unit_volume);
+            let fit = item_moves::units_that_fit(free, unit_volume);
             let amount = available.min(fit);
             let hold_full = fit <= amount;
             let free_volume = (free - amount as f64 * unit_volume).max(0.0);
@@ -186,7 +186,7 @@ pub(crate) fn put_in_hold(tx: &Transaction<'_>, (character, ship): (i64, i64), t
     Ok((stored, previous))
 }
 
-pub(crate) fn whole_units(volume: f64, unit_volume: f64) -> u64 {
+fn whole_units(volume: f64, unit_volume: f64) -> u64 {
     let units = volume / unit_volume;
     // Ore volumes are decimal, so an exact fit may be a float just below an integer.
     (units + 8.0 * f64::EPSILON * units).floor() as u64
@@ -196,6 +196,37 @@ pub(crate) fn whole_units(volume: f64, unit_volume: f64) -> u64 {
 mod tests {
     use super::*;
     use crate::item_moves::tests::Pilot;
+
+    #[test]
+    fn the_last_decimal_unit_fits_after_a_partial_mining_cycle() -> Result<()> {
+        let miner = Pilot::new()?;
+        crate::space::tests::static_map(&miner.db)?;
+        miner.db.call(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE static_cache_600004 ADD COLUMN published INTEGER DEFAULT 1;
+                 INSERT INTO static_cache_600002 VALUES(462,25);
+                 INSERT INTO static_cache_600004 VALUES(1230,462,0.1,0.0,1);",
+            )?;
+            Ok(())
+        })?;
+        let session = miner.undock(1)?;
+        let request = MineRequest {
+            character: miner.character, ship: miner.ship, system: 7, context: session.expected_context_revision,
+            asteroid: ids::belt_asteroid_id(40_009_256, 0).unwrap() as u64,
+            generation: 11, ore_type: 1230, initial_units: 60_000, yield_volume: 4_999.9,
+            hold_flag: flags::SPECIALIZED_ORE_HOLD, hold_capacity: 5_000.0,
+        };
+        let first = miner.db.mine_asteroid(request)?;
+        assert_eq!(first.cargo.unwrap().item.quantity, 49_999);
+        assert!(!first.hold_full);
+        let last = miner.db.mine_asteroid(MineRequest { yield_volume: 1.0, ..request })?;
+        assert_eq!(last.cargo.unwrap().item.quantity, 50_000);
+        assert!(last.hold_full);
+        assert!(miner.db.mine_asteroid(request)?.cargo.is_none());
+        assert_eq!(miner.db.belt_depletion(7, 11)?, [(request.asteroid, 50_000)]);
+        assert_eq!(item_moves::units_that_fit(0.099_999, 0.1), 0);
+        Ok(())
+    }
 
     #[test]
     fn extraction_shares_ore_between_pilots_and_commits_only_what_fits() -> Result<()> {

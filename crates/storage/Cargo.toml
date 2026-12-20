@@ -20,6 +20,14 @@ sha2.workspace = true
 thiserror.workspace = true
 zeroize = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
+
 [features]
 # Writer-side SQL for other crates' tests. Never enabled in a server build.
 test-support = []

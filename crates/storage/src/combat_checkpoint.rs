@@ -69,6 +69,15 @@ pub enum ChargeUse {
     Crystal { damage: f64, worn_out: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointPurpose {
+    Periodic,
+    Relocation,
+    /// The capsule boarding plan verifies the original passive set, then
+    /// replaces it in this same transaction. It must see the pre-loss keys.
+    Loss,
+}
+
 impl Storage {
     pub fn save_combat_checkpoints(&self, samples: Vec<Checkpoint>) -> Result<Vec<RelocatedItem>> {
         if samples.len() > MAX_CHECKPOINT_BATCH {
@@ -78,7 +87,7 @@ impl Storage {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut crystals = Vec::new();
             for sample in &samples {
-                persist_checkpoint(&tx, sample, true, &mut crystals)?;
+                persist_checkpoint(&tx, sample, CheckpointPurpose::Periodic, &mut crystals)?;
             }
             tx.commit()?;
             Ok(crystals)
@@ -91,7 +100,7 @@ impl Storage {
 pub(crate) fn persist_checkpoint(
     tx: &Transaction<'_>,
     sample: &Checkpoint,
-    save_position: bool,
+    purpose: CheckpointPurpose,
     crystals: &mut Vec<RelocatedItem>,
 ) -> Result<bool> {
     let (ship, character, system, context, sequence) = (
@@ -102,19 +111,37 @@ pub(crate) fn persist_checkpoint(
         id(sample.sequence)?,
     );
     let position = space::finite(sample.position)?;
-    let accepted = tx.prepare_cached(
+    // A relocation atomically advances the context in this same transaction.
+    // Validate the outgoing sequence against the last committed sample, but
+    // don't dirty its page just to leave a marker for a retired context.
+    // The active ship and context predicates reject every delayed departure
+    // sample once the new context commits, even on a jump straight back.
+    let accepted = if purpose == CheckpointPurpose::Relocation {
+        tx.prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM character_runtime r
+                WHERE r.character_id=?5 AND r.active_ship_id=?1 AND r.context_revision=?2
+                  AND r.context_valid=1 AND r.station_id IS NULL AND r.solar_system_id=?6
+                  AND ?2>0 AND ?3>0 AND ?4>0
+                  AND NOT EXISTS (
+                     SELECT 1 FROM space_combat_checkpoints c WHERE c.ship_id=?1
+                       AND (c.context_revision,c.sampled_at,c.sequence) >= (?2,?3,?4)))",
+        )?.query_row(params![ship, context, sample.at, sequence, character, system], |row| row.get::<_, usize>(0))?
+    } else {
+        tx.prepare_cached(
         "INSERT INTO space_combat_checkpoints(ship_id,context_revision,sampled_at,sequence)
          SELECT ?1,?2,?3,?4 FROM character_runtime r WHERE r.character_id=?5 AND r.active_ship_id=?1
            AND r.context_revision=?2 AND r.context_valid=1 AND r.station_id IS NULL AND r.solar_system_id=?6
          ON CONFLICT(ship_id) DO UPDATE SET context_revision=excluded.context_revision,
            sampled_at=excluded.sampled_at,sequence=excluded.sequence
          WHERE (excluded.context_revision,excluded.sampled_at,excluded.sequence) > (context_revision,sampled_at,sequence)",
-    )?.execute(params![ship, context, sample.at, sequence, character, system])?;
+        )?.execute(params![ship, context, sample.at, sequence, character, system])?
+    };
     if accepted == 0 {
         return Ok(false);
     }
     super::aggression::persist(tx, character, sample.at, &sample.aggression)?;
-    if save_position {
+    if purpose == CheckpointPurpose::Periodic {
         space::save_position_in_transaction(tx, ship, system, position)?;
     }
     let Some(state) = &sample.state else {
@@ -156,7 +183,7 @@ pub(crate) fn persist_checkpoint(
     // The fitting service flushes while the system holds its cycles, so older
     // samples cannot remove ammunition that a later reload added to the stack.
     for slot in &state.slots {
-        if let Some(crystal) = persist_slot(tx, sample, *slot, ship, character, system)? {
+        if let Some(crystal) = persist_slot(tx, sample, *slot, ship, character, system, purpose)? {
             crystals.push(crystal);
         }
     }
@@ -174,6 +201,7 @@ fn persist_slot(
     ship: i64,
     character: i64,
     system: i64,
+    purpose: CheckpointPurpose,
 ) -> Result<Option<RelocatedItem>> {
     if !flags::is_fitted(slot.flag) {
         return Err(Error::Invalid("invalid spent charge slot"));
@@ -233,10 +261,63 @@ fn persist_slot(
         1,
     )?;
     let item = destruction::destroy_item(tx, &operation, 0, slot.item)?;
+    if purpose != CheckpointPurpose::Loss {
+        retire_slot_effects(tx, character, id(slot.item)?)?;
+    }
     Ok(single.then_some(RelocatedItem {
         item,
         from_location: sample.ship,
         from_flag: slot.flag,
         from_owner: sample.character,
     }))
+}
+
+/// A terminal slot item cannot project effects into the next world snapshot.
+/// Keep all surviving start times and reject an already inconsistent count.
+fn retire_slot_effects(tx: &Transaction<'_>, character: i64, item: i64) -> Result<()> {
+    let removed = tx
+        .prepare_cached("DELETE FROM dogma_passive_effects WHERE character_id=?1 AND item_id=?2")?
+        .execute(params![character, item])?;
+    if removed == 0 {
+        return Ok(());
+    }
+    let updated = tx.prepare_cached(
+        "UPDATE dogma_passive_state SET active_count=active_count-?2,revision=revision+1
+         WHERE character_id=?1 AND active_count=?2+(
+             SELECT count(*) FROM dogma_passive_effects WHERE character_id=?1)",
+    )?.execute(params![character, removed])?;
+    if updated != 1 {
+        return Err(Error::Integrity("inconsistent passive count at slot retirement".into()));
+    }
+    Ok(())
+}
+
+/// Earlier checkpoints could leave passive keys on a terminal slot item.
+/// Run under the exclusive writer at open, before loading any pilot. Require
+/// both the immutable single-item receipt and its matching terminal custody.
+pub(super) fn reconcile_spent_slots(conn: &mut rusqlite::Connection) -> Result<()> {
+    use crate::inventory_trash::{JUNKYARD_LOCATION, TRASHED_FLAG};
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let spent = {
+        let mut query = tx.prepare(
+            "SELECT o.character_id,d.item_id
+             FROM item_destruction_operations o
+             JOIN item_destructions d ON d.operation=o.operation AND d.ordinal=0
+             JOIN items i ON i.id=d.item_id AND i.owner_id=o.character_id
+             JOIN item_metadata m ON m.item_id=d.item_id
+             WHERE o.kind IN ('ammunition_spent','crystal_destroyed') AND o.item_count=1
+             AND o.operation=(o.kind || '_' || d.item_id)
+             AND i.location_id=?1 AND m.flag_id=?2
+             AND EXISTS (SELECT 1 FROM dogma_passive_effects p
+                         WHERE p.character_id=o.character_id AND p.item_id=d.item_id)",
+        )?;
+        query.query_map(params![JUNKYARD_LOCATION, TRASHED_FLAG], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (character, item) in spent {
+        retire_slot_effects(&tx, character, item)?;
+    }
+    tx.commit()?;
+    Ok(())
 }

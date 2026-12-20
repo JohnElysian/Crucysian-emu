@@ -47,7 +47,7 @@ const ROLE_HANGAR_TAKE_1: i64 = 8192;
 const CONTAINER_GROUPS: [i64; 4] = [12, 340, 448, 649];
 /// Target const.typeBHMegaCargoShip keeps its real volume when packaged.
 const BH_MEGA_CARGO_SHIP: i64 = 11019;
-const SPACE_MARGIN: f64 = 1e-7;
+pub(super) const SPACE_MARGIN: f64 = 1e-7;
 /// The client limits names to 100 characters, or 20 for a ship (00803:5774-5777).
 const MAX_LABEL_CHARS: usize = 100;
 
@@ -744,6 +744,14 @@ pub(crate) fn used_volume_at(tx: &Transaction<'_>, location: i64, flag: i64) -> 
     }
     Ok(used)
 }
+/// Allow the same volume margin as a manual move. Subtracting a nearly full
+/// hold from its capacity can lose more precision than the free volume carries.
+pub(crate) fn units_that_fit(available: f64, unit: f64) -> u64 {
+    if unit == 0.0 { return u64::MAX; }
+    if available <= 0.0 { return 0; }
+    ((available + SPACE_MARGIN) / unit).floor() as u64
+}
+
 fn reserve_space(place: &Place, used: &mut f64, volume: f64) -> Result<()> {
     if let Some(capacity) = place.capacity {
         let available = capacity - *used;
@@ -822,6 +830,7 @@ pub(crate) fn bump_revision(tx: &Transaction<'_>, character: i64) -> Result<()> 
 }
 fn new_stack(
     tx: &Transaction<'_>,
+    source_id: i64,
     source: &Stack,
     place: &Place,
     quantity: i64,
@@ -839,6 +848,12 @@ fn new_stack(
     tx.prepare_cached("INSERT INTO item_metadata VALUES(?1,?2,0)")?.execute(params![item, place.flag],
     )?;
     tx.prepare_cached("INSERT INTO item_custom_names VALUES(?1,NULL)")?.execute([item])?;
+    // Only mission commodities can carry parcel provenance. Splitting an
+    // accepted shipment preserves it on both halves.
+    if source.category == 17 {
+        tx.prepare_cached("INSERT INTO courier_parcels(item_id,assignment)
+            SELECT ?1,assignment FROM courier_parcels WHERE item_id=?2")?.execute(params![item,source_id])?;
+    }
     let mut row = source.row(item as u64, place.location as u64, place.flag, quantity);
     row.item.owner_id = place.owner as u64;
     Ok(row)
@@ -1096,7 +1111,7 @@ fn move_stack(
             ),
             stack.quantity as u64,
         ));
-        let created = new_stack(tx, &stack, place, quantity, resources)?;
+        let created = new_stack(tx, item, &stack, place, quantity, resources)?;
         if crossing {
             audit(resources, from_space, &stack, created.item.id as i64, place, quantity)?;
         }
@@ -1236,6 +1251,12 @@ fn merge_stack(
     }
     if source.type_id != destination.type_id {
         return Err(changed(tx, true, destination_id, place.location));
+    }
+    if source.category == 17 && !tx.prepare_cached(
+        "SELECT (SELECT assignment FROM courier_parcels WHERE item_id=?1)
+        IS (SELECT assignment FROM courier_parcels WHERE item_id=?2)")?
+        .query_row(params![source_id, destination_id], |r| r.get::<_,bool>(0))? {
+        return Err(MoveRejection::SingletonMerge.into());
     }
     let quantity = i64::try_from(merge.quantity).map_err(|_| changed(tx, false, source_id, place.location))?;
     if quantity <= 0 || quantity > source.quantity {
@@ -1457,9 +1478,10 @@ impl Storage {
             let tx = conn.transaction()?;
             let profile = context(&tx, request)?;
             let place = resolve_place(&tx, &profile, target, &request)?;
-            let mut stacks: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+            let mut stacks: BTreeMap<(i64, Option<i64>), Vec<(i64, i64)>> = BTreeMap::new();
             {
-                let mut statement = tx.prepare_cached("SELECT i.type_id,i.id,i.quantity FROM items i JOIN item_metadata m ON m.item_id=i.id
+                let mut statement = tx.prepare_cached("SELECT i.type_id,i.id,i.quantity,p.assignment FROM items i JOIN item_metadata m ON m.item_id=i.id
+                     LEFT JOIN courier_parcels p ON p.item_id=i.id
                      WHERE i.owner_id=?1 AND i.location_id=?2 AND m.flag_id=?3 AND m.encoded_singleton=0
                      ORDER BY i.type_id,i.id LIMIT ?4")?;
                 let rows = statement.query_map(
@@ -1469,7 +1491,7 @@ impl Storage {
                         place.flag,
                         MAX_STACK_SCAN
                     ],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                    |r| Ok(((r.get::<_, i64>(0)?,r.get::<_, Option<i64>>(3)?), r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                 )?;
                 for row in rows {
                     let (type_id, item, quantity) = row?;
@@ -1534,7 +1556,7 @@ impl Storage {
                 stack.quantity as u64,
             ));
             let mut resources = MoveResources::new(request);
-            receipt.created.push(new_stack(&tx, &stack, &place, split, &mut resources)?);
+            receipt.created.push(new_stack(&tx, item, &stack, &place, split, &mut resources)?);
             bump_revision(&tx, character)?;
             let reservation = prepare(&receipt)?;
             tx.commit()?;
@@ -1674,11 +1696,14 @@ pub(crate) mod tests {
     }
     impl Pilot {
         pub(crate) fn new() -> Result<Self> {
+            Self::at_station(6)
+        }
+        pub(crate) fn at_station(station_id: u64) -> Result<Self> {
             let directory = tempfile::tempdir()?;
             let db = crate::characters::tests::fixture(&directory.path().join("moves.sqlite"))?;
             db.call(|conn| {
                 let tx = conn.transaction()?;
-                crate::character_services::initialize_account(&tx, 1)?;
+                crate::account_profile::initialize_new(&tx, 1)?;
                 tx.execute_batch(
                     "CREATE TABLE static_cache_600004(typeID INTEGER,groupID INTEGER,volume REAL,capacity REAL);
                      CREATE TABLE static_cache_600002(groupID INTEGER,categoryID INTEGER);
@@ -1693,13 +1718,18 @@ pub(crate) mod tests {
                 tx.commit()?;
                 Ok(())
             })?;
-            let created =
-                db.create_character_transaction(crate::characters::tests::command(1, "Mover", 1))?;
+            let mut character = crate::characters::tests::command(1, "Mover", 1);
+            character.station_id = station_id;
+            // This pilot can return through character selection after an
+            // inventory operation changes the active ship.
+            character.appearance_v1 = b"CCA1owned".to_vec();
+            character.portrait_v1 = b"CCP1owned".to_vec();
+            let created = db.create_character_transaction(character)?;
             let request = MoveRequest {
                 account_id: 1,
                 character_id: created.character_id,
                 expected_context_revision: 1,
-                station_id: Some(6),
+                station_id: Some(station_id),
                 now_filetime: 100,
                 at_sim_time: 100,
                 reached: [0; 2],

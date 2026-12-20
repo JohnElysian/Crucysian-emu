@@ -18,6 +18,49 @@ pub const CAPSULE_TYPE: u64 = 670;
 pub const HANGAR_FLAG: u32 = 4;
 pub(crate) const NO_FLAG: u32 = 0;
 
+/// Called only as part of a capsule docking transaction. The pilot stays in
+/// the capsule. The new ship is a normal hangar item and must be boarded.
+pub(super) fn replace_rookie_ship(
+    tx: &rusqlite::Transaction<'_>,
+    character: i64,
+    capsule: i64,
+    station: i64,
+    now: i64,
+) -> Result<()> {
+    // The immutable creation profile identifies this pilot's own racial ship.
+    // A packaged or untrained hull still counts. Other pilots' ships, ships in
+    // other stations and unrelated hangar items do not.
+    let starter: Option<i64> = tx.prepare_cached(
+        "SELECT p.ship_type_id FROM character_profiles p
+         JOIN static_cache_600004 t ON t.typeID=p.ship_type_id AND t.groupID=237
+         JOIN static_cache_600002 g ON g.groupID=t.groupID AND g.categoryID=6
+         WHERE p.character_id=?1
+           AND EXISTS(SELECT 1 FROM static_npcStations WHERE stationID=?2 AND isConquerable=0)
+           AND NOT EXISTS(SELECT 1 FROM items WHERE location_id=?3)
+           AND NOT EXISTS(
+             SELECT 1 FROM items i
+             JOIN item_metadata m ON m.item_id=i.id AND m.flag_id=?4
+             JOIN static_cache_600004 t ON t.typeID=i.type_id
+             JOIN static_cache_600002 g ON g.groupID=t.groupID AND g.categoryID=6
+             WHERE i.owner_id=?1 AND i.location_id=?2 AND i.type_id<>?5
+               AND NOT EXISTS(SELECT 1 FROM inventory_item_tombstones x WHERE x.item_id=i.id)
+               AND NOT EXISTS(SELECT 1 FROM item_destructions d WHERE d.item_id=i.id))",
+    )?.query_row(params![character, station, capsule, HANGAR_FLAG, CAPSULE_TYPE], |r| r.get(0))
+        .optional()?;
+    let Some(starter) = starter else { return Ok(()) };
+    let Some(modules) = super::fitting::rookie_fit(id_u64(starter)?) else { return Ok(()) };
+    let ids = characters::StaticIdCheck::load(tx)?;
+    let ship = characters::allocate_skill_item(tx, &ids)?;
+    tx.prepare_cached("INSERT INTO items(id,type_id,owner_id,location_id,quantity) VALUES(?1,?2,?3,?4,1)")?
+        .execute(params![ship, starter, character, station])?;
+    tx.prepare_cached("INSERT INTO item_metadata(item_id,flag_id,encoded_singleton) VALUES(?1,?2,1)")?
+        .execute(params![ship, HANGAR_FLAG])?;
+    tx.prepare_cached("INSERT INTO item_custom_names VALUES(?1,NULL)")?.execute([ship])?;
+    tx.prepare_cached("INSERT INTO docked_ship_initializations VALUES(?1,?2,1,NULL,1,1,1,0.0,0.0,0,0)")?
+        .execute(params![ship, character])?;
+    super::fitting::initialize_rookie_fit(tx, &ids, character, ship, modules, now)
+}
+
 /// The capsule Leave Ship brought out, as it now stands in the hangar.
 pub struct DockedCapsule {
     pub item: InventoryItem,

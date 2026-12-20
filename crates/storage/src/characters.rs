@@ -699,8 +699,8 @@ fn current_snapshot_in_transaction(
         return Ok(found);
     }
     let snapshot = read_snapshot_in_transaction(tx, account, character, allow_pending_deletion)?;
-    // Only a profile read where nothing has been written may be kept: a write
-    // transaction can still roll back, and its revisions would then be reused by
+    // While a transaction is open, only a profile read before any write
+    // may be kept. A rollback could otherwise let its revisions be reused by
     // the next committed change. (Using a kept profile inside a write transaction
     // is safe: committed revisions only grow, so a kept one never matches a newer
     // uncommitted state.)
@@ -711,25 +711,57 @@ fn current_snapshot_in_transaction(
     if let Some(check) = check
         && unwritten
     {
-        let database = database.to_owned();
-        PROFILES.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= PROFILE_CACHE_PILOTS && !cache.contains_key(&character) {
-                cache.clear();
-            }
-            cache.insert(
-                character,
-                CachedProfile {
-                    database,
-                    account,
-                    allow_pending_deletion,
-                    check,
-                    snapshot: snapshot.clone(),
-                },
-            );
-        });
+        cache_profile(database, account, character, allow_pending_deletion, check, &snapshot);
     }
     Ok(snapshot)
+}
+// Travel already loaded and validated this full profile in the writer's
+// transaction. Publish it to the same thread's read cache only AFTER a
+// successful commit. The next lookup still has to match every revision,
+// the station, the active ship and the owning account in this database.
+pub(super) fn remember_arrival(conn: &Connection, profile: &CharacterStateSnapshot) {
+    // All fields below came from a validated, playable SQLite snapshot.
+    let check = (
+        profile.context_revision as i64,
+        profile.data_revision as i64,
+        1,
+        profile.station_id.map(|s| s as i64),
+        profile.ship_item_id as i64,
+    );
+    cache_profile(
+        conn.path().unwrap_or_default(),
+        profile.account_id as i64,
+        profile.character_id as i64,
+        false,
+        check,
+        profile,
+    );
+}
+fn cache_profile(
+    database: &str,
+    account: i64,
+    character: i64,
+    allow_pending_deletion: bool,
+    check: ProfileCheck,
+    snapshot: &CharacterStateSnapshot,
+) {
+    let database = database.to_owned();
+    PROFILES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= PROFILE_CACHE_PILOTS && !cache.contains_key(&character) {
+            cache.clear();
+        }
+        cache.insert(
+            character,
+            CachedProfile {
+                database,
+                account,
+                allow_pending_deletion,
+                check,
+                snapshot: snapshot.clone(),
+            },
+        );
+    });
 }
 fn read_snapshot_in_transaction(
     tx: &Transaction<'_>,
@@ -975,6 +1007,34 @@ impl CreateCharacterCommand {
     }
 }
 
+/// CCP's CSM summary (p. 3, note 4) specifies a ship and 5,000 ISK per new pilot.
+/// Record that as a school payment after the zero opening balance is attested.
+/// This runs inside the creation receipt transaction, never on login or retry.
+pub(super) fn pay_starting_funds(
+    tx: &Transaction<'_>,
+    character: i64,
+    school_corporation: i64,
+    now: i64,
+) -> Result<()> {
+    use super::character_services::ISK_MINOR_UNITS_PER_UNIT;
+    use super::player_corporations::{LedgerEntry, character_party, ledger_move, treasury_party};
+    use crucysian_domain::ids::STARTING_FUNDS_TREASURY;
+    ledger_move(
+        tx,
+        treasury_party(tx, STARTING_FUNDS_TREASURY, school_corporation)?,
+        character_party(tx, character)?,
+        LedgerEntry {
+            ref_type: 11, // refCorporationPayment (01750:2371)
+            amount_minor: 5_000 * i64::from(ISK_MINOR_UNITS_PER_UNIT),
+            reference: None,
+            reason: Some("Starting funds".to_owned()),
+            actor: character,
+            now,
+        },
+    )?;
+    Ok(())
+}
+
 fn create(conn: &mut Connection, command: CreateCharacterCommand) -> Result<CreatedCharacter> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let account = id(command.account_id)?;
@@ -1081,6 +1141,15 @@ fn create(conn: &mut Connection, command: CreateCharacterCommand) -> Result<Crea
         id(command.corporation_id)?,
         id(command.created_filetime)?,
     )?;
+    pay_starting_funds(
+        &tx,
+        character,
+        id(command.corporation_id)?,
+        id(command.created_filetime)?,
+    )?;
+    // A host may have authorised an additional one-time payment before
+    // the account had a wallet. The ordinary school payment stays intact.
+    super::opening_capital::redeem(&tx, account, character, id(command.created_filetime)?)?;
     super::mail::initialize_character(&tx, character, id(command.corporation_id)?, id(command.created_filetime)?)?;
     super::contact_bookmarks::initialize_character(&tx, character, id(command.created_filetime)?)?;
     super::character_histories::initialize_character(
@@ -1127,9 +1196,11 @@ fn create(conn: &mut Connection, command: CreateCharacterCommand) -> Result<Crea
         ],
     )?;
     super::dogma::initialize_character(&tx, account, character, ship)?;
-    super::fitting::initialize_rookie_fit(
-        &tx, &static_ids, character, ship, command.ship_type_id, id(command.created_filetime)?,
-    )?;
+    if let Some(modules) = super::fitting::rookie_fit(command.ship_type_id) {
+        super::fitting::initialize_rookie_fit(
+            &tx, &static_ids, character, ship, modules, id(command.created_filetime)?,
+        )?;
+    }
     tx.prepare_cached("INSERT INTO character_creation_receipts VALUES(?1,?2,?3,?4,?5)")?.execute(params![
             account,
             command.name,
@@ -1439,7 +1510,7 @@ pub(super) mod tests {
             )
             .is_err()
         );
-        assert_eq!(db.wallet_balance(one.character_id)?, 0);
+        assert_eq!(db.wallet_balance(one.character_id)?, 500_000);
         conn.prepare_cached("UPDATE character_runtime SET context_revision=9223372036854775807 WHERE character_id=?1")?.execute([two.character_id as i64])?;
         assert!(
             conn.prepare_cached("UPDATE items SET location_id=7 WHERE id=?1")?.execute([two.ship_item_id as i64]
@@ -1617,7 +1688,7 @@ pub(super) mod tests {
                 replayed: false
             }
         );
-        assert_eq!(db.wallet_balance(first.character_id)?, 0);
+        assert_eq!(db.wallet_balance(first.character_id)?, 500_000);
         let ship = db.item(first.ship_item_id)?.unwrap();
         assert_eq!(
             (ship.owner_id, ship.location_id, ship.type_id, ship.quantity),
@@ -1645,6 +1716,25 @@ pub(super) mod tests {
                 .character_id,
             first.character_id
         );
+        assert_eq!(reopened.wallet_balance(first.character_id)?, 500_000);
+        let treasury = crucysian_domain::ids::STARTING_FUNDS_TREASURY;
+        assert_eq!(
+            reopened.wallet_balance(treasury as u64)?,
+            crate::player_corporations::TREASURY_OPENING_MINOR - 500_000
+        );
+        reopened.call(move |c| {
+            let (entries, net, credit): (i64, i64, i64) = c.query_row(
+                "SELECT count(*),sum(e.delta),sum(CASE WHEN e.wallet_id=?2 THEN e.delta ELSE 0 END)
+                 FROM wallet_transfers t JOIN wallet_entries e ON t.op=e.op
+                 JOIN general_wallet_journal j ON j.operation=t.op AND j.wallet_id=e.wallet_id
+                 WHERE t.source=?1 AND t.destination=?2 AND j.owner_id1=5 AND j.owner_id2=?2
+                   AND j.occurred_filetime=1 AND j.ref_type=11 AND j.balance_after-j.balance_before=e.delta",
+                params![treasury, first.character_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!((entries, net, credit), (2, 0, 500_000));
+            Ok(())
+        })?;
         reopened.call(move |c| {
             let row: (i64,i64,i64,Vec<u8>,Vec<u8>)=c.prepare_cached("SELECT p.race_id,p.created_filetime,w.wallet_id,u.appearance,u.portrait FROM character_profiles p JOIN character_wallets w ON w.character_id=p.character_id JOIN character_customization u ON u.character_id=p.character_id WHERE p.character_id=?1")?.query_row([first.character_id as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
             assert_eq!(row,(2,1,first.character_id as i64,vec![1,2],vec![3,4])); Ok(())
@@ -1667,6 +1757,11 @@ pub(super) mod tests {
                 "characters",
                 "items",
                 "wallets",
+                "wallet_entries",
+                "wallet_transfers",
+                "general_wallet_journal",
+                "wallet_history_state",
+                "wallet_balance_pending",
                 "character_profiles",
                 "character_customization",
                 "character_wallets",
@@ -1814,7 +1909,7 @@ pub(super) mod tests {
                 view.wallet_balance,
                 view.wallet_allows_negative
             ),
-            (created.character_id, 123, false)
+            (created.character_id, 500_123, false)
         );
         assert_eq!(
             (

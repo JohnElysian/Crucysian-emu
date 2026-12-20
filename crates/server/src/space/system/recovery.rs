@@ -1,17 +1,12 @@
 //! Tractor beams and salvagers. The client draws both and has their messages; the rules
 //! behind them were the server's own, and are a reconstruction.
 use super::super::combat::{activation::{ActivationRefusal, Cycle}, profile::ModuleEffect};
-use super::super::loss::debris_slim;
-use super::{Action, Debris, SystemTask, debris};
+use super::{Action, Debris, SystemTask};
 use crate::dogma_service::activation::{ACCESS_DIFFICULTY_BONUS, MAX_TRACTOR_VELOCITY};
 use crate::outbound::SelectedEvent;
 use crucysian_protocol::exceptions::{MessageParam, MessageParams};
-use crucysian_simulation::destiny::{Ball, Vector};
-use crucysian_storage::{
-    combat::LossDebris,
-    space_cargo::{ContainerKind, JETCAN_LIFETIME, LootedWreck, SpaceContainer},
-    space_salvage::{SalvageOutcome, SalvageRequest},
-};
+use crucysian_simulation::destiny::Ball;
+use crucysian_storage::space_salvage::{SalvageOutcome, SalvageRequest};
 use std::sync::Arc;
 
 /// How a towed container flies, and how far from the ship it is kept.
@@ -92,10 +87,7 @@ impl SystemTask {
             Action::SetBallRigid { id: target },
             Action::SetBallPosition { id: target, point },
         ]);
-        let Some(debris) = self.debris.get_mut(&target) else { return };
-        if let Some(wreck) = debris.unopened.as_mut() {
-            wreck.position = point;
-        } else if debris.container.is_some() {
+        if self.debris.get(&target).is_some_and(|debris| debris.container.is_some()) {
             self.profiles.move_container(target as u64, self.statics.system_id(), point);
         }
     }
@@ -161,34 +153,13 @@ impl SystemTask {
             (false, false) => "SalvagingSuccess",
         };
         self.notice(character, message, &[("type", MessageParam::Type(job.wreck_type))]);
-        // A wreck first opened while its salvage was on its way to storage stands until
-        // it expires: what it holds is being taken.
-        let Some(standing) = self.debris.get(&job.wreck).filter(|debris| debris.container.is_none() || job.request.wreck.is_some()) else { return };
-        let left = standing.unopened.as_deref().cloned();
-        let position = self.park.ball(job.wreck).map_or(job.request.position, |ball| ball.position);
+        // First open and salvage both address the same stored row. Only the
+        // can in the commit can replace it, even if expiry already hid the wreck.
         self.remove_debris(job.wreck);
         if let Some(can) = can && let Err(error) = self.insert_debris(can) {
             eprintln!("space: salvaged wreck's container not shown: {error:#}");
         }
-        if let Some(left) = left { self.leave_loot(left, position); }
         self.route_bubbles(Vec::new());
-    }
-    /// What a salvaged NPC wreck held stays behind in a cargo container.
-    fn leave_loot(&mut self, wreck: LootedWreck, position: Vector) {
-        let Some(item_id) = self.profiles.item_id() else { return };
-        let kind = self.npc_catalog.jetcan;
-        let container = SpaceContainer {
-            item_id,
-            type_id: kind.type_id,
-            kind: ContainerKind::Jetcan,
-            launcher: None,
-            created_sim: self.now.0,
-            expires_sim: self.now.0.saturating_add(JETCAN_LIFETIME),
-            ..wreck.container
-        };
-        let slim = debris_slim(&LossDebris { container, empty: false });
-        let unopened = Some(Box::new(LootedWreck { container, position, loot: wreck.loot }));
-        self.stand_transient(debris(kind, Debris { slim, container: None, unopened }, position), container.expires_sim);
     }
     /// One of the client's messages, to one pilot.
     pub(super) fn notice(&self, character: u64, message: &str, fields: &[(&'static str, MessageParam)]) {

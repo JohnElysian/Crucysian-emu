@@ -12,6 +12,8 @@
 /handover.md
 /handover.txt
 /config/local.toml
+/config/pilots.json
+/config/pilots.json.pending
 /config/crypto/
 /config/crypto.pending/
 /config/client-setup/

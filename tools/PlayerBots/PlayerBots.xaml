@@ -1,0 +1,1310 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PlayerBots · Crucysian" WindowStartupLocation="CenterScreen" WindowStyle="None"
+        ResizeMode="CanResize" Width="1300" Height="740" Background="#070F1C"
+        TextElement.FontFamily="Segoe UI Variable Text, Segoe UI" TextElement.FontSize="14"
+        TextElement.Foreground="#EDF5FF" UseLayoutRounding="True" TextOptions.TextFormattingMode="Ideal">
+  <WindowChrome.WindowChrome>
+    <WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
+  </WindowChrome.WindowChrome>
+  <Window.Resources>
+    <Style x:Key="Panel" TargetType="Border">
+      <Setter Property="Background" Value="#0D1929"/>
+      <Setter Property="BorderBrush" Value="#23344A"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="15"/>
+    </Style>
+    <Style x:Key="Title" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="Segoe UI Variable Display, Segoe UI"/>
+      <Setter Property="FontSize" Value="19"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+    </Style>
+    <Style x:Key="Sub" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#99AFC6"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+    </Style>
+    <Style x:Key="Label" TargetType="TextBlock" BasedOn="{StaticResource Sub}">
+      <Setter Property="Foreground" Value="#9FB6CF"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="FontSize" Value="11"/>
+    </Style>
+    <Style x:Key="Figure" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#F0F7FF"/>
+      <Setter Property="FontSize" Value="16"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+      <Setter Property="Margin" Value="0,3,5,0"/>
+    </Style>
+    <Style x:Key="Button" TargetType="Button">
+      <Setter Property="Foreground" Value="#DEECF9"/>
+      <Setter Property="Background" Value="#15273B"/>
+      <Setter Property="BorderBrush" Value="#334A60"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Padding" Value="13,0"/>
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Face" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Face" Property="BorderBrush" Value="#82B9E4"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Face" Property="BorderBrush" Value="#B5DFFF"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Face" Property="Opacity" Value=".7"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Face" Property="Opacity" Value=".42"/><Setter Property="Cursor" Value="Arrow"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource Button}">
+      <Setter Property="Background" Value="#68EDDB"/><Setter Property="Foreground" Value="#062826"/><Setter Property="BorderBrush" Value="#8BF2DE"/>
+    </Style>
+    <Style x:Key="Small" TargetType="Button" BasedOn="{StaticResource Button}">
+      <Setter Property="Height" Value="29"/><Setter Property="Padding" Value="10,0"/><Setter Property="FontSize" Value="12"/>
+    </Style>
+    <Style x:Key="Duty" TargetType="Button" BasedOn="{StaticResource Button}">
+      <Setter Property="Height" Value="Auto"/><Setter Property="VerticalAlignment" Value="Stretch"/>
+      <Setter Property="Margin" Value="0,1"/><Setter Property="Padding" Value="8,0"/>
+      <Setter Property="Background" Value="#101F32"/><Setter Property="BorderBrush" Value="#20364B"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Face" CornerRadius="6" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                    Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}"
+                    DataContext="{Binding Content,RelativeSource={RelativeSource TemplatedParent}}">
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="104"/><ColumnDefinition/><ColumnDefinition Width="55"/><ColumnDefinition Width="55"/><ColumnDefinition Width="55"/></Grid.ColumnDefinitions>
+                <Grid.Resources><Style TargetType="TextBlock"><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="HorizontalAlignment" Value="Right"/></Style></Grid.Resources>
+                <TextBlock Text="{Binding Label}" Foreground="{Binding Color}" HorizontalAlignment="Left"/>
+                <Border Grid.Column="1" Height="5" Background="#253A52" CornerRadius="2" Margin="0,0,5,0">
+                  <Border Background="{Binding Color}" CornerRadius="2">
+                    <Border.RenderTransform><ScaleTransform ScaleX="{Binding Share}"/></Border.RenderTransform>
+                  </Border>
+                </Border>
+                <TextBlock Grid.Column="2" Text="{Binding FirstCount, StringFormat={}{0:N0}}" FontWeight="Normal" Foreground="#BBDFEF"/>
+                <TextBlock Grid.Column="3" Text="{Binding SecondCount, StringFormat={}{0:N0}}" FontWeight="Normal" Foreground="#BDCEDE"/>
+                <TextBlock Grid.Column="4" Text="{Binding Total, StringFormat={}{0:N0}}" Foreground="#F5FAFF"/>
+              </Grid>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Face" Property="BorderBrush" Value="#82B9E4"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Face" Property="BorderBrush" Value="#D2F4FF"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Face" Property="Opacity" Value=".72"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SimTab" TargetType="Button" BasedOn="{StaticResource Small}">
+      <Setter Property="Height" Value="24"/><Setter Property="FontSize" Value="11.5"/><Setter Property="Padding" Value="7,0"/>
+    </Style>
+    <!-- The same folded cube marks manufacturing in the map and job sheet. -->
+    <DrawingBrush x:Key="FactoryMark" Stretch="Uniform">
+      <DrawingBrush.Drawing>
+        <DrawingGroup>
+          <GeometryDrawing Brush="#C3EDFF" Geometry="M2,8 L16,0 30,8 16,16 Z"/>
+          <GeometryDrawing Brush="#8BE4DB" Geometry="M1,10 L15,18 15,34 1,26 Z"/>
+          <GeometryDrawing Brush="#9584F5" Geometry="M17,18 L31,10 31,26 17,34 Z"/>
+          <GeometryDrawing Brush="#488BB4" Geometry="M9,4 L11,3 25,11 23,12 Z"/>
+          <GeometryDrawing Brush="#5C4CAF" Geometry="M23,14.5 L25,13.4 25,19 23,20 Z"/>
+        </DrawingGroup>
+      </DrawingBrush.Drawing>
+    </DrawingBrush>
+    <Style x:Key="SimNumber" TargetType="TextBlock" BasedOn="{StaticResource Figure}">
+      <Setter Property="Margin" Value="0"/><Setter Property="FontSize" Value="20"/>
+    </Style>
+    <Style x:Key="SimTiming" TargetType="TextBlock" BasedOn="{StaticResource SimNumber}">
+      <Setter Property="Foreground" Value="#B2C8DC"/>
+      <Style.Triggers>
+        <Trigger Property="Tag" Value="OnTime"><Setter Property="Foreground" Value="#71EFDB"/></Trigger>
+        <Trigger Property="Tag" Value="BelowTarget"><Setter Property="Foreground" Value="#FFC785"/></Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="SimLabel" TargetType="TextBlock" BasedOn="{StaticResource Sub}">
+      <Setter Property="FontSize" Value="11.5"/><Setter Property="Foreground" Value="#B6CCE1"/>
+    </Style>
+    <Style x:Key="CapacityDetail" TargetType="TextBlock" BasedOn="{StaticResource Sub}">
+      <Setter Property="Focusable" Value="True"/>
+      <Setter Property="ToolTipService.ShowsToolTipOnKeyboardFocus" Value="True"/>
+      <Setter Property="ToolTipService.ShowDuration" Value="30000"/>
+      <Style.Triggers>
+        <Trigger Property="IsKeyboardFocused" Value="True">
+          <Setter Property="TextDecorations" Value="Underline"/><Setter Property="Background" Value="#1C364B"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="Chrome" TargetType="Button" BasedOn="{StaticResource Button}">
+      <Setter Property="Width" Value="34"/><Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="Padding" Value="0"/><Setter Property="Margin" Value="2,0"/><Setter Property="IsTabStop" Value="False"/>
+    </Style>
+    <Style x:Key="PageTrack" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="9"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <!-- Leave room at both ends for a grabbable thumb even when
+                 thousands of pilot rows compress the native track. -->
+            <Track x:Name="PART_Track" IsDirectionReversed="True" Margin="0,8">
+              <Track.DecreaseRepeatButton>
+                <RepeatButton Command="{x:Static ScrollBar.PageUpCommand}" Style="{StaticResource PageTrack}"/>
+              </Track.DecreaseRepeatButton>
+              <Track.IncreaseRepeatButton>
+                <RepeatButton Command="{x:Static ScrollBar.PageDownCommand}" Style="{StaticResource PageTrack}"/>
+              </Track.IncreaseRepeatButton>
+              <Track.Thumb>
+                <Thumb>
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                      <Grid Background="Transparent" Margin="0,-8">
+                        <Border x:Name="Grip" Background="#516D89" CornerRadius="4" Width="7" Margin="0,2"/>
+                      </Grid>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Grip" Property="Background" Value="#78CBE6"/></Trigger>
+                        <Trigger Property="IsDragging" Value="True"><Setter TargetName="Grip" Property="Background" Value="#8DEDE2"/></Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+            </Track>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="RowItem" TargetType="ListBoxItem">
+      <Setter Property="Foreground" Value="#E8F0FA"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Border x:Name="Row" Background="Transparent" BorderThickness="3,0,0,0" BorderBrush="Transparent" Margin="0,1" Padding="0">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#142A40"/></Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="Row" Property="Background" Value="#173449"/><Setter TargetName="Row" Property="BorderBrush" Value="#62E8D6"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="#B6ECFF"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Rows" TargetType="ListBox">
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#E8F0FA"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+      <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto"/>
+      <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+      <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+      <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+      <Setter Property="VirtualizingPanel.ScrollUnit" Value="Pixel"/>
+      <Setter Property="ItemContainerStyle" Value="{StaticResource RowItem}"/>
+    </Style>
+    <DataTemplate x:Key="MarketRow">
+      <Grid Height="{Binding Tag, RelativeSource={RelativeSource AncestorType={x:Type ListBox}}}" Margin="16,0,15,0" ToolTip="{Binding Detail}">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="55"/><ColumnDefinition/><ColumnDefinition Width="132"/></Grid.ColumnDefinitions>
+        <Border x:Name="Badge" Background="#173C40" Height="24" Width="46" HorizontalAlignment="Left" CornerRadius="6">
+          <TextBlock x:Name="Side" Text="{Binding Side}" HorizontalAlignment="Center" Style="{StaticResource Label}" Foreground="#79EFDC"/>
+        </Border>
+        <StackPanel Grid.Column="1" Margin="0,0,8,0" VerticalAlignment="Center">
+          <TextBlock Text="{Binding Product}" Style="{StaticResource Figure}" FontSize="13.5" Margin="0,0,0,1"/>
+          <TextBlock Text="{Binding Place}" Style="{StaticResource Sub}"/>
+        </StackPanel>
+        <StackPanel Grid.Column="2" VerticalAlignment="Center">
+          <TextBlock Text="{Binding UnitPrice}" Style="{StaticResource Figure}" FontSize="13.5" Margin="0,0,0,1" HorizontalAlignment="Right"/>
+          <TextBlock Text="{Binding Movement}" Style="{StaticResource Sub}" Foreground="{Binding Direction}" HorizontalAlignment="Right"/>
+        </StackPanel>
+      </Grid>
+      <DataTemplate.Triggers>
+        <DataTrigger Binding="{Binding buy}" Value="False">
+          <Setter TargetName="Badge" Property="Background" Value="#353355"/>
+          <Setter TargetName="Side" Property="Foreground" Value="#C8B0FF"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Stored}" Value="True">
+          <Setter TargetName="Badge" Property="Background" Value="#433629"/>
+          <Setter TargetName="Side" Property="Foreground" Value="#FFD393"/>
+        </DataTrigger>
+      </DataTemplate.Triggers>
+    </DataTemplate>
+    <DataTemplate x:Key="EventRow">
+      <Grid Margin="17,7,15,7">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="67"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <TextBlock Text="{Binding Clock}" Style="{StaticResource Sub}" FontFamily="Consolas" FontSize="12" Foreground="#8FACC5" VerticalAlignment="Top" Margin="0,3,0,0"/>
+        <TextBlock Grid.Column="1" Text="{Binding text}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="56" FontSize="13.5" ToolTip="{Binding text}"/>
+      </Grid>
+    </DataTemplate>
+    <Style x:Key="Filter" TargetType="ComboBox">
+      <Setter Property="Background" Value="#101F32"/>
+      <Setter Property="Foreground" Value="#DCEAF7"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton Cursor="Hand" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}" Focusable="False">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton"><Border CornerRadius="8" Background="#112338" BorderBrush="#2E4359" BorderThickness="1"/></ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" VerticalAlignment="Center" Margin="10,0,20,0"/>
+              <Path IsHitTestVisible="False" Margin="0,0,10,0" Data="M0,0 L4,4 8,0" Stroke="#A3C5E0" StrokeThickness="1.4" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+              <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False">
+                <Border Background="#14263A" BorderThickness="1" BorderBrush="#3B5874" CornerRadius="8" Padding="4" MinWidth="120" Margin="0,3,0,0">
+                  <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                </Border>
+              </Popup>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Setter Property="ItemContainerStyle">
+        <Setter.Value>
+          <Style TargetType="ComboBoxItem">
+            <Setter Property="Foreground" Value="#DFEBF8"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="ComboBoxItem">
+                  <Border x:Name="Item" CornerRadius="5" Background="Transparent" Padding="8,6"><ContentPresenter/></Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Item" Property="Background" Value="#29506A"/></Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <Viewbox x:Name="FitWindow" Stretch="Uniform" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+    <Grid x:Name="Surface" Width="1300" Height="740" Background="#070F1C">
+      <Grid.RowDefinitions><RowDefinition Height="66"/><RowDefinition Height="1.03*"/><RowDefinition Height="14"/><RowDefinition/><RowDefinition Height="37"/></Grid.RowDefinitions>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="1.6*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*" MinWidth="395"/><ColumnDefinition Width="20"/></Grid.ColumnDefinitions>
+
+      <!-- Orbital mark and native window controls. -->
+      <Grid x:Name="TitleBar" Grid.ColumnSpan="5" Background="Transparent" Margin="19,0,12,0">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <DockPanel VerticalAlignment="Center" Margin="0,0,8,0" IsHitTestVisible="False">
+          <Canvas Width="48" Height="48">
+            <Ellipse Width="34" Height="34" Canvas.Left="7" Canvas.Top="7" Stroke="#305A76" StrokeThickness="1.5"/>
+            <Path Data="M10,30 A15,15 0 1 1 37,31" Stroke="#70F4E4" StrokeThickness="2.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+            <Ellipse Width="47" Height="14" Canvas.Left=".5" Canvas.Top="17" Stroke="#77C1E1" StrokeThickness="1.4" RenderTransformOrigin=".5,.5">
+              <Ellipse.RenderTransform><RotateTransform Angle="-34"/></Ellipse.RenderTransform>
+            </Ellipse>
+            <Path Data="M24,12 L26.4,21.6 36,24 26.4,26.4 24,36 21.6,26.4 12,24 21.6,21.6Z" Fill="#E9FFFF"/>
+            <Ellipse Canvas.Left="38" Canvas.Top="6" Width="5" Height="5" Fill="#FFCD83"/>
+          </Canvas>
+          <StackPanel VerticalAlignment="Center" Margin="10,0,0,0">
+            <TextBlock Foreground="#8FAAC1" FontSize="9.5" FontWeight="SemiBold" Text="C R U C Y S I A N"/>
+            <TextBlock Text="PlayerBots" FontSize="22" FontWeight="SemiBold" Margin="0,-2,0,0"/>
+          </StackPanel>
+          <Rectangle Width="1" Height="26" Fill="#273B50" Margin="24,0"/>
+          <Ellipse x:Name="Signal" Width="7" Height="7" Fill="#8EA6BD" VerticalAlignment="Center"/>
+          <TextBlock x:Name="Connection" Margin="8,0,0,0" Foreground="#AEC2D6" VerticalAlignment="Center" FontSize="13" FontWeight="SemiBold" Text="Connecting"/>
+          <TextBlock x:Name="Updated" Margin="13,0,0,0" Style="{StaticResource Sub}"/>
+        </DockPanel>
+        <StackPanel Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal">
+          <Button x:Name="FleetToggle" Style="{StaticResource Button}" Padding="11,0" Margin="0,0,8,0" Visibility="Collapsed"
+                  AutomationProperties.Name="{Binding Text, ElementName=FleetAction}"
+                  AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}">
+            <StackPanel Orientation="Horizontal">
+              <Path x:Name="FleetIcon" Fill="#BDA7FF" VerticalAlignment="Center" Data="M9,0 L13,9 9,7 5,9 Z M3,7 L6,14 3,12.5 0,14 Z M15,7 L18,14 15,12.5 12,14 Z"/>
+              <TextBlock x:Name="FleetAction" Margin="8,0,0,0" Text="Fleet" VerticalAlignment="Center"/>
+              <Border x:Name="LossBadge" Margin="7,0,0,0" Padding="6,2" CornerRadius="6" VerticalAlignment="Center"
+                      Background="#482636" Visibility="Collapsed">
+                <TextBlock x:Name="LossBadgeText" Foreground="#FFB7A7" FontSize="11.5" FontWeight="SemiBold"/>
+              </Border>
+            </StackPanel>
+          </Button>
+          <Button x:Name="CapacityToggle" Style="{StaticResource Button}" Margin="0,0,8,0" Visibility="Collapsed"
+                  AutomationProperties.Name="{Binding Text, ElementName=CapacityAction}" ToolTip="Compare sustained pilot counts with grouping on or off">
+            <StackPanel Orientation="Horizontal">
+              <Path Data="M0,9 L4,9 7,2 10,13 13,6 15,9 19,9" Stroke="#72EFDC" StrokeLineJoin="Round" StrokeThickness="1.5" VerticalAlignment="Center"/>
+              <TextBlock x:Name="CapacityAction" Margin="8,0,0,0" Text="Capacity"/>
+            </StackPanel>
+          </Button>
+          <Button x:Name="Refresh" Style="{StaticResource Button}" Margin="0,0,8,0" ToolTip="Reconnect to the pilot monitor (F5)" AutomationProperties.Name="Refresh">
+            <StackPanel Orientation="Horizontal">
+              <Path Data="M12,5 A6,6 0 1 0 12,10 M12,1 V5 H8" Stroke="#B0D3E7" StrokeThickness="1.5" VerticalAlignment="Center"/>
+              <TextBlock Margin="8,0,0,0" Text="Refresh"/>
+            </StackPanel>
+          </Button>
+          <Button x:Name="Setup" Style="{StaticResource Button}" ToolTip="Open Setup and choose Settings" AutomationProperties.Name="Open Setup">
+            <StackPanel Orientation="Horizontal">
+              <Path Data="M0,3 H5 M8,3 H15 M0,11 H9 M12,11 H15 M5,1 H8 V5 H5Z M9,9 H12 V13 H9Z" Stroke="#B0D3E7" StrokeThickness="1.4" VerticalAlignment="Center"/>
+              <TextBlock Margin="8,0,0,0" Text="Setup"/>
+            </StackPanel>
+          </Button>
+          <Rectangle Width="1" Height="23" Fill="#273B50" Margin="16,0,10,0"/>
+          <Button x:Name="Minimize" Style="{StaticResource Chrome}" AutomationProperties.Name="Minimise"><Path Data="M0,0 H11" Stroke="#ADC3D7"/></Button>
+          <Button x:Name="Maximize" Style="{StaticResource Chrome}" AutomationProperties.Name="Maximise or restore"><Rectangle Width="10" Height="10" Stroke="#ADC3D7"/></Button>
+          <Button x:Name="Close" Style="{StaticResource Chrome}" AutomationProperties.Name="Close"><Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="#ADC3D7" StrokeThickness="1.2"/></Button>
+        </StackPanel>
+      </Grid>
+
+      <!-- The sky is decoration. Only Atlas adds geographical marks. -->
+      <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource Panel}">
+        <Grid x:Name="Hero" ClipToBounds="True">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="249"/><ColumnDefinition/></Grid.ColumnDefinitions>
+          <Grid x:Name="SkyHost" Grid.ColumnSpan="2" IsHitTestVisible="False"/>
+          <Viewbox Grid.ColumnSpan="2" Stretch="Fill" IsHitTestVisible="False">
+            <Canvas Width="800" Height="300">
+              <Path x:Name="Glimmer" Stroke="#93BCD9" StrokeThickness=".85" Opacity=".55" Data="M301,67 h6 M304,64 v6 M380,216 h4 M382,214 v4 M709,52 h7 M712.5,48.5 v7 M585,202 h4 M587,200 v4 M682,246 h4 M684,244 v4"/>
+              <Path x:Name="Shimmer" Stroke="#D0E5FD" StrokeThickness=".8" Opacity=".35" Data="M333,179 h5 M335.5,176.5 v5 M463,89 h3 M464.5,87.5 v3 M610,55 h4 M612,53 v4 M742,173 h5 M744.5,170.5 v5 M491,259 h4 M493,257 v4"/>
+            </Canvas>
+          </Viewbox>
+          <Grid x:Name="MapView" Grid.Column="1">
+            <Grid x:Name="AtlasHost" ClipToBounds="True" Margin="0,24,10,10" AutomationProperties.Name="Occupied systems. Select one to filter the roster."/>
+            <Grid Margin="7,11,19,0" Height="29" VerticalAlignment="Top">
+              <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <Button x:Name="FollowChip" Style="{StaticResource Small}" HorizontalAlignment="Left" Visibility="Collapsed" Margin="0,0,8,0"
+                      Background="#DD0B2735" Foreground="#99F8E3" BorderBrush="#39717C" Padding="9,0" AutomationProperties.Name="Stop following">
+                <DockPanel>
+                  <Path Data="M0,0 L7,7 M7,0 L0,7" DockPanel.Dock="Right" Stroke="#A0F2E3" StrokeThickness="1.4" Margin="9,0,0,0" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="FollowText" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
+                </DockPanel>
+              </Button>
+              <StackPanel x:Name="Legend" Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal" IsHitTestVisible="False">
+                <Ellipse Width="7" Height="7" Fill="#5FF1D8" Margin="0,0,6,0"/><TextBlock Text="In space" Style="{StaticResource Sub}"/>
+                <Ellipse Width="7" Height="7" Fill="#FFC470" Margin="15,0,6,0"/><TextBlock Text="Docked" Style="{StaticResource Sub}"/>
+              </StackPanel>
+            </Grid>
+            <TextBlock x:Name="AtlasEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="255" TextWrapping="Wrap" TextAlignment="Center" Text="No locations reported" Style="{StaticResource Sub}" IsHitTestVisible="False"/>
+            <DockPanel VerticalAlignment="Bottom" Margin="7,0,16,12">
+              <Button x:Name="JobsOpen" Style="{StaticResource Small}" Background="#E40E2836" Foreground="#8CF8E5" BorderBrush="#325963" Visibility="Collapsed"
+                      AutomationProperties.Name="Show pilot jobs and wallet balances" ToolTip="Filter the roster by job or available ISK">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="M0,1 H13 M0,6 H8 M0,11 H11" Stroke="#7AF0DA" StrokeThickness="2.3" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                  <TextBlock Text="Jobs &amp; ISK"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="FactoryQuick" Style="{StaticResource Small}" Margin="6,0,0,0" Background="#EC242341" Foreground="#D6CAFF" BorderBrush="#4F4778" Visibility="Collapsed"
+                      AutomationProperties.Name="Open factory" ToolTip="See plans, quotes, jobs and confirmed production">
+                <StackPanel Orientation="Horizontal">
+                  <Rectangle Width="13" Height="14" Fill="{StaticResource FactoryMark}" Margin="0,0,6,0"/>
+                  <TextBlock Text="Factory"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="FitMap" DockPanel.Dock="Right" Style="{StaticResource Small}" Background="#B10D1E31" Content="Fit map" ToolTip="Fit all systems and stop following. Scroll to zoom, drag to pan, or select a system to filter the roster."/>
+              <TextBlock x:Name="FillHint" Visibility="Collapsed" Foreground="#FFD599" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                         VerticalAlignment="Center" HorizontalAlignment="Center" Margin="8,0" ToolTip="An amber ring marks a pilot’s current system. Market orders can fill remotely."/>
+            </DockPanel>
+          </Grid>
+          <Border x:Name="JobsPanel" Grid.Column="1" Visibility="Collapsed" BorderThickness="1,0,0,0" BorderBrush="#233C52" Background="#F809192A">
+            <Grid Margin="13,10,15,11">
+              <Grid.RowDefinitions><RowDefinition Height="28"/><RowDefinition Height="23"/><RowDefinition/><RowDefinition Height="22"/></Grid.RowDefinitions>
+              <DockPanel>
+                <Button x:Name="JobsClose" DockPanel.Dock="Right" Content="Show map" Style="{StaticResource SimTab}" ToolTip="Show the map and clear the current roster breakdown (Esc)"/>
+                <Button x:Name="JobsSwitch" DockPanel.Dock="Right" Content="Balances" Margin="0,0,5,0" Foreground="#C9B7FF" Style="{StaticResource SimTab}"/>
+                <Button x:Name="ProgressOpen" DockPanel.Dock="Right" Content="Progress" Margin="0,0,5,0" Foreground="#9EF0DB" Style="{StaticResource SimTab}" Visibility="Collapsed"/>
+                <Button x:Name="FactoryOpen" DockPanel.Dock="Right" Content="Factory" Margin="0,0,5,0" Foreground="#D6CAFF" Style="{StaticResource SimTab}" Visibility="Collapsed" ToolTip="See production and clear the current job or balance filter"/>
+                <TextBlock x:Name="JobsTitle" Text="CURRENT JOBS" Style="{StaticResource Label}" Foreground="#8DF1E1" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+              </DockPanel>
+              <Grid Grid.Row="1" Margin="9,0">
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="55"/><ColumnDefinition Width="55"/><ColumnDefinition Width="55"/></Grid.ColumnDefinitions>
+                <TextBlock x:Name="JobsShare" Text="Share of online pilots" TextTrimming="CharacterEllipsis" Style="{StaticResource SimLabel}" VerticalAlignment="Center"/>
+                <TextBlock x:Name="JobsFirst" Grid.Column="1" HorizontalAlignment="Right" Style="{StaticResource SimLabel}" Text="Active" VerticalAlignment="Center"/>
+                <TextBlock x:Name="JobsSecond" Grid.Column="2" HorizontalAlignment="Right" Style="{StaticResource SimLabel}" Text="In space" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="3" HorizontalAlignment="Right" Style="{StaticResource SimLabel}" Text="Online" VerticalAlignment="Center"/>
+              </Grid>
+              <UniformGrid x:Name="JobsRows" Grid.Row="2" Columns="1">
+                <Button Style="{StaticResource Duty}"/><Button Style="{StaticResource Duty}"/>
+                <Button Style="{StaticResource Duty}"/><Button Style="{StaticResource Duty}"/>
+                <Button Style="{StaticResource Duty}"/><Button Style="{StaticResource Duty}"/>
+                <Button Style="{StaticResource Duty}"/><Button Style="{StaticResource Duty}"/>
+              </UniformGrid>
+              <TextBlock x:Name="JobsNote" Grid.Row="3" Style="{StaticResource Sub}" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis"/>
+            </Grid>
+          </Border>
+          <Border x:Name="FactoryPanel" Grid.Column="1" Visibility="Collapsed" BorderThickness="1,0,0,0" BorderBrush="#394862">
+            <Border.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint=".9,1">
+                <GradientStop Color="#FF202442" Offset="0"/>
+                <GradientStop Color="#FF101F34" Offset=".48"/>
+                <GradientStop Color="#FF0A1829" Offset="1"/>
+              </LinearGradientBrush>
+            </Border.Background>
+            <Grid Margin="12,9,13,8">
+              <Grid.RowDefinitions><RowDefinition Height="30"/><RowDefinition/></Grid.RowDefinitions>
+              <DockPanel>
+                <Button x:Name="FactoryBack" Style="{StaticResource Small}" Width="28" Height="26" Padding="0" Margin="0,0,9,0" Background="#28304F" BorderBrush="#485276">
+                  <Path Data="M7,0 L1,6 7,12 M1,6 H13" Stroke="#DFDBFF" StrokeThickness="1.6" StrokeLineJoin="Round"/>
+                </Button>
+                <Button x:Name="FactoryClose" DockPanel.Dock="Right" Content="Show map" Style="{StaticResource SimTab}" ToolTip="Return to the star map"/>
+                <Rectangle Width="16" Height="18" Fill="{StaticResource FactoryMark}" Margin="0,0,7,0"/>
+                <TextBlock Style="{StaticResource Title}" FontSize="16" Foreground="#EEE8FF" Text="Factory"/>
+                <TextBlock x:Name="FactoryStamp" Style="{StaticResource SimLabel}" Margin="9,0,6,0"/>
+              </DockPanel>
+              <Grid Grid.Row="1" x:Name="FactoryOverview">
+                <Grid.RowDefinitions><RowDefinition Height="62"/><RowDefinition/></Grid.RowDefinitions>
+                <Border x:Name="FactoryMetrics" Background="#8E0A1425" CornerRadius="9" BorderThickness="1" Margin="0,5,0,4"
+                        Focusable="True" ToolTipService.ShowsToolTipOnKeyboardFocus="True" ToolTipService.ShowDuration="30000"
+                        AutomationProperties.Name="Factory totals" AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}">
+                  <Border.Style>
+                    <Style TargetType="Border">
+                      <Setter Property="BorderBrush" Value="#2E415F"/>
+                      <Style.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="BorderBrush" Value="#B5DFFF"/></Trigger></Style.Triggers>
+                    </Style>
+                  </Border.Style>
+                  <UniformGrid Rows="1" Margin="9,0,1,0">
+                    <StackPanel VerticalAlignment="Center">
+                      <TextBlock Style="{StaticResource SimLabel}" Text="Under way"/>
+                      <TextBlock x:Name="FactoryRunning" Style="{StaticResource SimNumber}" Foreground="#8ED7FF"/>
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center">
+                      <TextBlock Style="{StaticResource SimLabel}" Text="To collect"/>
+                      <TextBlock x:Name="FactoryReady" Style="{StaticResource SimNumber}" Foreground="#7CF2D4"/>
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center">
+                      <TextBlock Style="{StaticResource SimLabel}" Text="Delivered"/>
+                      <TextBlock x:Name="FactoryDelivered" Style="{StaticResource SimNumber}"/>
+                    </StackPanel>
+                    <StackPanel VerticalAlignment="Center">
+                      <TextBlock Style="{StaticResource SimLabel}" Text="Units built"/>
+                      <TextBlock x:Name="FactoryBuilt" Style="{StaticResource SimNumber}" Foreground="#CAB8FF"/>
+                    </StackPanel>
+                  </UniformGrid>
+                </Border>
+                <ListBox x:Name="FactoryList" Grid.Row="1" Style="{StaticResource Rows}" AutomationProperties.Name="Factory reports by pilot"
+                         AutomationProperties.HelpText="Choose a report with the arrow keys. Press Enter to see the job and pilot. Escape goes back.">
+                  <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem" BasedOn="{StaticResource RowItem}">
+                      <Setter Property="HorizontalAlignment" Value="Left"/>
+                      <Setter Property="Width" Value="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType={x:Type ScrollViewer}}}"/>
+                    </Style>
+                  </ListBox.ItemContainerStyle>
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <Grid Height="47" Margin="1,0,6,0" ToolTip="{Binding}" ToolTipService.ShowDuration="30000">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="70"/><ColumnDefinition/><ColumnDefinition Width="99"/><ColumnDefinition Width="12"/></Grid.ColumnDefinitions>
+                        <Border Height="24" CornerRadius="7" BorderThickness="1" Background="#182844" BorderBrush="#334565">
+                          <TextBlock Text="{Binding Report.Stage}" Style="{StaticResource Label}" Foreground="{Binding Report.Accent}" HorizontalAlignment="Center"/>
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="9,0,6,0">
+                          <TextBlock Text="{Binding Product}" Style="{StaticResource Figure}" FontSize="13" Margin="0"/>
+                          <TextBlock Text="{Binding Location}" Style="{StaticResource Sub}" FontSize="11.5"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Schedule}" Style="{StaticResource SimLabel}" HorizontalAlignment="Right" Foreground="{Binding Report.Accent}"/>
+                          <Border x:Name="Track" Visibility="Collapsed" Height="4" Background="#253B53" CornerRadius="2" Margin="6,6,0,0">
+                            <Border CornerRadius="2" Background="{Binding Report.Accent}"><Border.RenderTransform><ScaleTransform ScaleX="{Binding Share}"/></Border.RenderTransform></Border>
+                          </Border>
+                        </StackPanel>
+                        <Path Grid.Column="3" Data="M0,0 L4,4 0,8" Stroke="#819BB2" StrokeThickness="1.4" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                      </Grid>
+                      <DataTemplate.Triggers><DataTrigger Binding="{Binding Timed}" Value="True"><Setter TargetName="Track" Property="Visibility" Value="Visible"/></DataTrigger></DataTemplate.Triggers>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <StackPanel Grid.Row="1" x:Name="FactoryEmpty" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center">
+                  <Rectangle Width="29" Height="32" Fill="{StaticResource FactoryMark}" Margin="0,0,0,9"/>
+                  <TextBlock Text="No factory reports yet" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                  <TextBlock Text="Plans and quotes appear here as pilots report them." Style="{StaticResource Sub}" TextWrapping="Wrap" TextAlignment="Center" Margin="8,4"/>
+                </StackPanel>
+              </Grid>
+              <ScrollViewer Grid.Row="1" x:Name="FactorySheet" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                            AutomationProperties.Name="Pilot manufacturing details">
+                <StackPanel Margin="2,7,5,0">
+                  <Border CornerRadius="11" BorderBrush="#425174" BorderThickness="1" Padding="12,8">
+                    <Border.Background>
+                      <LinearGradientBrush StartPoint="0,0" EndPoint="1,.4">
+                        <GradientStop Color="#302D56" Offset="0"/><GradientStop Color="#162F45" Offset="1"/>
+                      </LinearGradientBrush>
+                    </Border.Background>
+                    <DockPanel>
+                      <Viewbox Width="53" Height="55" Margin="0,0,10,0" IsHitTestVisible="False">
+                        <Canvas Width="66" Height="68">
+                          <Path Data="M33,1 L63,18 63,51 33,67 3,51 3,18 Z M3,18 L33,34 63,18 M33,34 V67" Stroke="#9389DC" StrokeDashArray="3 3"/>
+                          <Rectangle Width="42" Height="46" Canvas.Left="12" Canvas.Top="11" Fill="{StaticResource FactoryMark}"/>
+                          <Path Data="M52,2 V14 M46,8 H58 M7,49 V57 M3,53 H11" Stroke="#B9F7FF" StrokeThickness="1.7"/>
+                        </Canvas>
+                      </Viewbox>
+                      <StackPanel VerticalAlignment="Center">
+                        <DockPanel>
+                          <TextBlock x:Name="FactoryPhase" Style="{StaticResource Label}" Margin="0,0,9,0"/>
+                          <TextBlock x:Name="FactoryOperator" Style="{StaticResource SimLabel}"/>
+                        </DockPanel>
+                        <TextBlock x:Name="FactoryProduct" Style="{StaticResource Title}" FontSize="17" TextWrapping="Wrap" Margin="0,1"/>
+                        <TextBlock x:Name="FactoryPlace" Style="{StaticResource Sub}" TextWrapping="Wrap" FontSize="12"/>
+                      </StackPanel>
+                    </DockPanel>
+                  </Border>
+                  <Grid Margin="3,9,3,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="1.2*"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                    <StackPanel Margin="0,0,6,0">
+                      <TextBlock x:Name="FactoryFeeLabel" Style="{StaticResource Label}"/>
+                      <TextBlock x:Name="FactoryFee" Style="{StaticResource Figure}" Margin="0,1" FontSize="14" Foreground="#D9CBFF"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1">
+                      <TextBlock x:Name="FactoryJob" Style="{StaticResource Label}"/>
+                      <TextBlock x:Name="FactoryTime" Style="{StaticResource CapacityDetail}" FontSize="14" Foreground="#98E9FF" FontWeight="SemiBold" Margin="0,1"/>
+                    </StackPanel>
+                  </Grid>
+                  <Border x:Name="FactoryTrack" Height="5" CornerRadius="3" Background="#263D5A" Margin="3,6,3,1">
+                    <Border CornerRadius="3">
+                      <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#A28DFF" Offset="0"/><GradientStop Color="#65EDD9" Offset="1"/></LinearGradientBrush></Border.Background>
+                      <Border.RenderTransform><ScaleTransform x:Name="FactoryProgress" ScaleX="0"/></Border.RenderTransform>
+                    </Border>
+                  </Border>
+                  <TextBlock x:Name="FactoryElapsed" Style="{StaticResource SimLabel}" Margin="3,4,3,0"/>
+                  <TextBlock x:Name="FactoryDetail" TextWrapping="Wrap" Foreground="#C1D4E9" FontSize="12.5" Margin="3,7,3,3"/>
+                  <Border x:Name="FactoryOutput" CornerRadius="9" BorderThickness="1" Background="#0E2A36" BorderBrush="#23505A" Padding="10,7" Margin="0,9,0,1">
+                    <DockPanel>
+                      <Path Data="M1,7 L5,11 13,2" Stroke="#7AF2CF" StrokeThickness="1.8" StrokeLineJoin="Round" VerticalAlignment="Center" Margin="0,0,9,0"/>
+                      <TextBlock x:Name="FactoryCollected" Style="{StaticResource Sub}" Foreground="#A2EDDB" TextWrapping="Wrap"/>
+                    </DockPanel>
+                  </Border>
+                </StackPanel>
+              </ScrollViewer>
+            </Grid>
+          </Border>
+          <!-- Compare game timing and host capacity without losing the map selection. -->
+          <Border x:Name="SimulationPanel" Grid.Column="1" Visibility="Collapsed" BorderThickness="1,0,0,0" BorderBrush="#233C52">
+            <Border.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#F40A2030" Offset="0"/><GradientStop Color="#FA0B192B" Offset=".58"/><GradientStop Color="#F7121B33" Offset="1"/>
+              </LinearGradientBrush>
+            </Border.Background>
+            <Grid Margin="13,12,16,12">
+              <Grid.RowDefinitions><RowDefinition Height="25"/><RowDefinition Height="55"/><RowDefinition Height="51"/><RowDefinition Height="27"/><RowDefinition/></Grid.RowDefinitions>
+              <DockPanel>
+                <TextBlock x:Name="SimStamp" DockPanel.Dock="Right" Style="{StaticResource Sub}" FontSize="12" Margin="5,0,0,0" ToolTip="{Binding ToolTip, ElementName=SimScope}"/>
+                <Path Stroke="#6DECDC" StrokeThickness="1.5" StrokeLineJoin="Round" VerticalAlignment="Center" Margin="0,0,6,0" Data="M1,7 A6,6 0 1 1 13,7 A6,6 0 1 1 1,7 M7,3 V7 L10,9"/>
+                <TextBlock x:Name="SimScope" Focusable="True" Cursor="Help" ToolTipService.ShowsToolTipOnKeyboardFocus="True"
+                           ToolTipService.InitialShowDelay="250" ToolTipService.ShowDuration="45000" Text="SIMULATION  ·  All players  ⓘ">
+                  <TextBlock.Style>
+                    <Style TargetType="TextBlock" BasedOn="{StaticResource Label}">
+                      <Setter Property="Foreground" Value="#BFE6EE"/>
+                      <Style.Triggers>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="TextDecorations" Value="Underline"/><Setter Property="Foreground" Value="#9CFFEB"/></Trigger>
+                      </Style.Triggers>
+                    </Style>
+                  </TextBlock.Style>
+                </TextBlock>
+              </DockPanel>
+              <UniformGrid x:Name="SimTimings" Grid.Row="1" Rows="1" Margin="0,3,0,0" ToolTip="{Binding ToolTip, ElementName=SimScope}" ToolTipService.ShowDuration="45000">
+                <Border CornerRadius="8" Background="#10293B" BorderBrush="#264459" BorderThickness="1" Margin="0,0,4,0">
+                  <StackPanel VerticalAlignment="Center" Margin="7,0">
+                    <TextBlock x:Name="SimSystems" Style="{StaticResource SimTiming}"/>
+                    <TextBlock x:Name="SimSystemLabel" Style="{StaticResource SimLabel}" Text="System ticks ≤50 ms"/>
+                  </StackPanel>
+                </Border>
+                <Border CornerRadius="8" Background="#10293B" BorderBrush="#264459" BorderThickness="1" Margin="2,0">
+                  <StackPanel VerticalAlignment="Center" Margin="7,0">
+                    <TextBlock x:Name="SimPilots" Style="{StaticResource SimTiming}"/>
+                    <TextBlock Style="{StaticResource SimLabel}" Text="Pilot ticks ≤50 ms"/>
+                  </StackPanel>
+                </Border>
+                <Border CornerRadius="8" Background="#162941" BorderBrush="#304760" BorderThickness="1" Margin="4,0,0,0">
+                  <StackPanel VerticalAlignment="Center" Margin="7,0">
+                    <TextBlock x:Name="SimMissed" Style="{StaticResource SimNumber}" Foreground="#B2DAFF"/>
+                    <TextBlock Style="{StaticResource SimLabel}" Text="Missed deadlines"/>
+                  </StackPanel>
+                </Border>
+              </UniformGrid>
+              <UniformGrid Grid.Row="2" x:Name="SimWork" Rows="1" Margin="7,0,0,0" ToolTip="{Binding ToolTip, ElementName=SimScope}" ToolTipService.ShowDuration="45000">
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock x:Name="SimCycles" Style="{StaticResource Figure}"/>
+                  <TextBlock Text="Mining cycles" Style="{StaticResource SimLabel}"/>
+                </StackPanel>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock x:Name="SimOre" Style="{StaticResource Figure}"/>
+                  <TextBlock Text="Ore units" Style="{StaticResource SimLabel}"/>
+                </StackPanel>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock x:Name="SimHits" Style="{StaticResource Figure}"/>
+                  <TextBlock Text="Combat hits" Style="{StaticResource SimLabel}"/>
+                </StackPanel>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock x:Name="SimKills" Style="{StaticResource Figure}"/>
+                  <TextBlock Text="NPC kills" Style="{StaticResource SimLabel}"/>
+                </StackPanel>
+              </UniformGrid>
+              <DockPanel Grid.Row="3">
+                <Button x:Name="SimFinish" Style="{StaticResource SimTab}" Content="Finish" ToolTip="Time from scheduled start to finish in occupied systems. The target is 99% within 50 ms. Amber marks missed one-second deadlines."/>
+                <Button x:Name="SimPhases" Style="{StaticResource SimTab}" Content="Phase p99" ToolTip="Wake lag and work time, both p99. Their peaks can occur on different ticks."/>
+                <Button x:Name="SimActivity" Style="{StaticResource SimTab}" Content="Activity" ToolTip="Each point counts completed mining cycles and combat hits across the server over about five seconds. Choose Finish to see delays in milliseconds."/>
+                <Button x:Name="SimWrites" Style="{StaticResource SimTab}" Content="Writes" ToolTip="Database (DB) and write-ahead journal (WAL) traffic from this server. Hover for the interval and total since startup. These are software writes. Windows and the drive can combine them."/>
+                <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Right" Margin="6,0,0,0">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="SimPrimary" Style="{StaticResource Sub}" FontSize="12" Foreground="#5FF1D8" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="SimSecondary" Style="{StaticResource Sub}" FontSize="12" Margin="10,0,1,0" Foreground="#BEB1FF" FontWeight="SemiBold"/>
+                  </StackPanel>
+                </Viewbox>
+              </DockPanel>
+              <Grid Grid.Row="4" x:Name="SimHost" ClipToBounds="True"/>
+            </Grid>
+          </Border>
+          <Grid x:Name="Population" Margin="23,19,0,19">
+            <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <Grid x:Name="PopulationStats">
+              <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="1.4*"/><RowDefinition/></Grid.RowDefinitions>
+              <DockPanel Margin="0,0,10,0">
+                <Button x:Name="TargetToggle" DockPanel.Dock="Right" Style="{StaticResource Small}" Padding="8,0" Height="25" Margin="4,-5,0,0"
+                        FontSize="11.5" Visibility="Collapsed" ToolTipService.ShowOnDisabled="True" Background="#153641" Foreground="#92F4E4" BorderBrush="#2F5A67"
+                        AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}">
+                  <StackPanel Orientation="Horizontal">
+                    <Path Data="M0,3 H4 M7,3 H13 M0,10 H7 M10,10 H13 M4,1 H7 V5 H4Z M7,8 H10 V12 H7Z"
+                          Stroke="#84F3E0" StrokeThickness="1.3" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                    <TextBlock x:Name="TargetAction" Text="Set target" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Button>
+                <TextBlock x:Name="PopulationLabel" Text="PILOTS ONLINE" Style="{StaticResource Label}" Foreground="#B3CBDE"/>
+              </DockPanel>
+              <Viewbox Grid.Row="1" StretchDirection="DownOnly" HorizontalAlignment="Left" Margin="0,0,10,0">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock x:Name="Online" FontSize="69" FontFamily="Segoe UI Variable Display, Segoe UI" FontWeight="Light" Text="—"/>
+                  <TextBlock x:Name="Target" FontSize="23" Foreground="#8CA8C3" VerticalAlignment="Bottom" Margin="10,0,0,16" ToolTip="Target population"/>
+                </StackPanel>
+              </Viewbox>
+              <UniformGrid Grid.Row="2" Rows="1" VerticalAlignment="Center" Margin="0,0,0,10">
+                <StackPanel><TextBlock x:Name="Active" FontSize="21" FontWeight="SemiBold" Text="—"/><TextBlock Style="{StaticResource Sub}" Text="Active"/></StackPanel>
+                <StackPanel><TextBlock x:Name="Flying" FontSize="21" FontWeight="SemiBold" Text="—"/><TextBlock Style="{StaticResource Sub}" Text="In space"/></StackPanel>
+                <StackPanel><TextBlock x:Name="Systems" FontSize="21" FontWeight="SemiBold" Text="—"/><TextBlock Style="{StaticResource Sub}" Text="Systems"/></StackPanel>
+              </UniformGrid>
+            </Grid>
+            <Border x:Name="TargetEditor" Visibility="Collapsed" Margin="-8,-6,8,9" MaxHeight="202" Padding="9,6,9,7" CornerRadius="12"
+                    BorderBrush="#30636A" BorderThickness="1" KeyboardNavigation.TabNavigation="Local">
+              <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Color="#113439" Offset="0"/><GradientStop Color="#0F2237" Offset=".54"/><GradientStop Color="#192440" Offset="1"/>
+                </LinearGradientBrush>
+              </Border.Background>
+              <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="22"/><RowDefinition Height="39"/><RowDefinition Height="20"/><RowDefinition/><RowDefinition Height="30"/></Grid.RowDefinitions>
+                <DockPanel>
+                  <TextBlock x:Name="TargetOnline" DockPanel.Dock="Right" Style="{StaticResource Sub}" FontSize="12" Foreground="#BED9E8"/>
+                  <TextBlock Text="LIVE TARGET" Style="{StaticResource Label}" Foreground="#8BF1E3"/>
+                </DockPanel>
+                <Grid Grid.Row="1">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="49"/><ColumnDefinition/><ColumnDefinition Width="49"/></Grid.ColumnDefinitions>
+                  <Button x:Name="TargetLess" Style="{StaticResource Small}" Padding="2,0" Height="33" KeyboardNavigation.TabIndex="1"/>
+                  <Border Grid.Column="1" Margin="6,1" CornerRadius="7" Background="#08192B" BorderThickness="1">
+                    <Border.Style>
+                      <Style TargetType="Border">
+                        <Setter Property="BorderBrush" Value="#406579"/>
+                        <Style.Triggers>
+                          <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter Property="BorderBrush" Value="#84F3E0"/></Trigger>
+                        </Style.Triggers>
+                      </Style>
+                    </Border.Style>
+                    <TextBox x:Name="TargetInput" KeyboardNavigation.TabIndex="0" TextAlignment="Center" VerticalContentAlignment="Center"
+                             BorderThickness="0" Background="Transparent" Foreground="#F2FBFF" CaretBrush="#E4FBFF" SelectionBrush="#2E697E"
+                             FontSize="20" FontWeight="SemiBold" Padding="0" AutomationProperties.Name="Target pilots for this run"/>
+                  </Border>
+                  <Button x:Name="TargetMore" Grid.Column="2" Style="{StaticResource Small}" Padding="2,0" Height="33" KeyboardNavigation.TabIndex="2"/>
+                </Grid>
+                <TextBlock x:Name="TargetRange" Grid.Row="2" Style="{StaticResource Sub}" FontSize="12" TextAlignment="Center" Foreground="#AFCADD"/>
+                <TextBlock x:Name="TargetPreview" Grid.Row="3" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap"
+                           TextAlignment="Center" AutomationProperties.LiveSetting="Polite" ToolTipService.ShowDuration="30000"/>
+                <Grid Grid.Row="4">
+                  <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                  <Button x:Name="TargetCancel" Content="Cancel" Style="{StaticResource Small}" Margin="0,0,4,0" KeyboardNavigation.TabIndex="3" ToolTip="Keep the current target (Esc)"/>
+                  <Button x:Name="TargetApply" Grid.Column="1" Content="Apply" Style="{StaticResource Primary}" Height="29" Margin="4,0,0,0"
+                          KeyboardNavigation.TabIndex="4" IsEnabled="False" ToolTipService.ShowOnDisabled="True" AutomationProperties.Name="Apply target for this run"/>
+                </Grid>
+              </Grid>
+            </Border>
+            <StackPanel Grid.Row="1" Orientation="Horizontal">
+              <Button x:Name="PauseAll" Style="{StaticResource Primary}" Padding="12,0" IsEnabled="False" AutomationProperties.Name="Pause all">
+                <StackPanel Orientation="Horizontal">
+                  <Path x:Name="PauseIcon" Fill="#103830" Data="M0,0 H3 V11 H0Z M6,0 H9 V11 H6Z" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="PauseLabel" Text="Pause all" Margin="8,0,0,0"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="RecallAll" Style="{StaticResource Button}" Padding="12,0" IsEnabled="False" Margin="8,0,0,0" ToolTip="Return online pilots to reachable stations and pause them. Pending returns continue on reconnect. New pilots wait." Content="Recall all"/>
+            </StackPanel>
+          </Grid>
+          <StackPanel x:Name="Unavailable" Visibility="Collapsed" Grid.ColumnSpan="2" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="26,0" Width="315">
+            <TextBlock Text="PLAYERBOTS" Style="{StaticResource Label}" Foreground="#6DE0D1"/>
+            <TextBlock x:Name="EmptyHeading" FontSize="28" FontWeight="Light" Margin="0,7,0,0" TextWrapping="Wrap"/>
+            <TextBlock x:Name="EmptyBody" TextWrapping="Wrap" Foreground="#B5C9DA" FontSize="14" Margin="0,9,0,18"/>
+            <Border x:Name="PreparationTrack" Height="6" Width="300" HorizontalAlignment="Left" Background="#283E59" CornerRadius="3" Margin="0,0,0,8" Visibility="Collapsed">
+              <Border x:Name="PreparationFill" HorizontalAlignment="Left" CornerRadius="3" Width="0">
+                <Border.Background>
+                  <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                    <GradientStop Offset="0" Color="#9373F9"/>
+                    <GradientStop Offset="0.6" Color="#7EBBFF"/>
+                    <GradientStop Offset="1" Color="#68EADB"/>
+                  </LinearGradientBrush>
+                </Border.Background>
+              </Border>
+            </Border>
+            <Button x:Name="EmptyAction" Style="{StaticResource Primary}" HorizontalAlignment="Left" Content="Open Setup"/>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <Border Grid.Row="1" Grid.Column="3" Style="{StaticResource Panel}">
+        <Grid Margin="20,15,20,13">
+          <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="44"/></Grid.RowDefinitions>
+          <Grid x:Name="WalletPanel">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="50"/><RowDefinition/><RowDefinition Height="54"/></Grid.RowDefinitions>
+            <TextBlock Style="{StaticResource Label}" Text="NET WALLET CHANGE" ToolTip="Observed balance increases less decreases this run. Transfers and escrow can affect balances."/>
+            <TextBlock x:Name="Uptime" Style="{StaticResource Sub}" HorizontalAlignment="Right" Text="This run"/>
+            <Viewbox Grid.Row="1" StretchDirection="DownOnly" HorizontalAlignment="Left">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock x:Name="Net" FontFamily="Segoe UI Variable Display, Segoe UI" FontWeight="SemiBold" FontSize="35" Text="—" Foreground="#72EFDC"/>
+                <TextBlock Text="ISK" VerticalAlignment="Bottom" Margin="9,0,0,7" Foreground="#97B3C9" FontWeight="SemiBold"/>
+              </StackPanel>
+            </Viewbox>
+            <Grid Grid.Row="2" Margin="0,0,0,4">
+              <Grid x:Name="TraceHost" ClipToBounds="True" Margin="0,0,0,16"/>
+              <TextBlock x:Name="TraceHint" Style="{StaticResource Sub}" FontSize="11.5" VerticalAlignment="Bottom"/>
+            </Grid>
+            <UniformGrid Grid.Row="3" Rows="1" VerticalAlignment="Center">
+              <StackPanel ToolTip="{Binding ToolTip, ElementName=Earned}"><TextBlock Text="Wallet in" Style="{StaticResource Sub}"/><TextBlock x:Name="Earned" Style="{StaticResource Figure}" Text="—"/></StackPanel>
+              <StackPanel ToolTip="{Binding ToolTip, ElementName=Spent}"><TextBlock Text="Wallet out" Style="{StaticResource Sub}"/><TextBlock x:Name="Spent" Style="{StaticResource Figure}" Text="—"/></StackPanel>
+              <StackPanel ToolTip="{Binding ToolTip, ElementName=Trades}"><TextBlock Text="Trades" Style="{StaticResource Sub}"/><TextBlock x:Name="Trades" Style="{StaticResource Figure}" Text="—"/></StackPanel>
+              <StackPanel><TextBlock Text="Ore mined" Style="{StaticResource Sub}"/><TextBlock x:Name="Ore" Style="{StaticResource Figure}" Text="—"/></StackPanel>
+            </UniformGrid>
+          </Grid>
+          <Grid x:Name="FleetPanel" Visibility="Collapsed" Margin="0,0,0,9">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="0.86*" MinHeight="67"/><RowDefinition/></Grid.RowDefinitions>
+            <TextBlock Text="BOUNTIES PAID" Style="{StaticResource Label}"/>
+            <TextBlock x:Name="FleetRun" Style="{StaticResource Sub}" HorizontalAlignment="Right"/>
+            <Grid Grid.Row="1" x:Name="BountySummary" Margin="0,0,0,8">
+              <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="79"/></Grid.ColumnDefinitions>
+              <StackPanel VerticalAlignment="Center">
+                <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="BountyTotal" FontFamily="Segoe UI Variable Display, Segoe UI" FontWeight="SemiBold" FontSize="32" Text="—" Foreground="#FFD595"/>
+                    <TextBlock Text="ISK" VerticalAlignment="Bottom" Margin="8,0,0,6" Foreground="#B7BECE" FontWeight="SemiBold"/>
+                  </StackPanel>
+                </Viewbox>
+                <TextBlock x:Name="BountyPayments" Style="{StaticResource Sub}" FontSize="12"/>
+              </StackPanel>
+              <Viewbox Grid.Column="1" StretchDirection="DownOnly" IsHitTestVisible="False" HorizontalAlignment="Right">
+                <Canvas Width="78" Height="62">
+                  <Ellipse Width="62" Height="62" Canvas.Left="8">
+                    <Ellipse.Fill>
+                      <RadialGradientBrush>
+                        <GradientStop Offset="0" Color="#535358A7"/><GradientStop Offset="1" Color="#005358A7"/>
+                      </RadialGradientBrush>
+                    </Ellipse.Fill>
+                  </Ellipse>
+                  <Ellipse Canvas.Left="15" Canvas.Top="7" Width="48" Height="48" Stroke="#405677"/>
+                  <Path Data="M3,38 Q15,8 75,19 M3,38 Q60,52 75,19" Stroke="#6F679E" StrokeThickness="1"/>
+                  <Path Data="M39,10 L48,35 39,29 30,35Z M24,28 L30,45 24,41 18,45Z M54,28 L60,45 54,41 48,45Z" Fill="#BCA7FC"/>
+                  <Path Data="M39,10 L39,29 30,35Z M24,28 L24,41 18,45Z M54,28 L54,41 48,45Z" Fill="#DFEFFF"/>
+                  <Path Data="M36,34 L39,49 42,34 39,32Z M22,44 L24,52 26,44 24,43Z M52,44 L54,52 56,44 54,43Z">
+                    <Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Offset="0" Color="#84F4FF"/><GradientStop Offset="1" Color="#003DF5FF"/></LinearGradientBrush></Path.Fill>
+                  </Path>
+                  <Ellipse Width="4" Height="4" Canvas.Left="7" Canvas.Top="26" Fill="#FFCA7C"/>
+                  <Ellipse Width="3" Height="3" Canvas.Left="67" Canvas.Top="26" Fill="#83F5E7"/>
+                </Canvas>
+              </Viewbox>
+            </Grid>
+            <UniformGrid Grid.Row="2" Rows="1">
+              <Border x:Name="JumpsCard" BorderThickness="1" CornerRadius="9" Background="#14243B" BorderBrush="#293E59" Margin="0,0,5,0">
+                <StackPanel VerticalAlignment="Center" Margin="10,0">
+                  <Path Data="M0,2 L6,8 0,14 M7,2 L13,8 7,14" Stroke="#90C5FF" StrokeThickness="2" StrokeLineJoin="Round" HorizontalAlignment="Left"/>
+                  <Viewbox HorizontalAlignment="Left" StretchDirection="DownOnly"><TextBlock x:Name="FleetJumps" FontSize="22" FontWeight="SemiBold" Text="—"/></Viewbox>
+                  <TextBlock Text="Jumps" Style="{StaticResource Sub}" Foreground="#A6CFFF"/>
+                </StackPanel>
+              </Border>
+              <Border x:Name="DockingsCard" BorderThickness="1" CornerRadius="9" Background="#0D2931" BorderBrush="#254753" Margin="3,0">
+                <StackPanel VerticalAlignment="Center" Margin="10,0">
+                  <Path Data="M8,1 V10 M4,6 L8,10 12,6 M1,9 V14 H15 V9" Stroke="#64E9D8" StrokeThickness="1.7" StrokeLineJoin="Round" HorizontalAlignment="Left"/>
+                  <Viewbox HorizontalAlignment="Left" StretchDirection="DownOnly"><TextBlock x:Name="FleetDockings" FontSize="22" FontWeight="SemiBold" Text="—"/></Viewbox>
+                  <TextBlock Text="Dockings" Style="{StaticResource Sub}" Foreground="#84EFDD"/>
+                </StackPanel>
+              </Border>
+              <Border x:Name="LootCard" Visibility="Collapsed" BorderThickness="1" CornerRadius="9" Background="#252242" BorderBrush="#473F68" Margin="4,0,2,0">
+                <StackPanel VerticalAlignment="Center" Margin="9,0">
+                  <Path Data="M1,5 L8,1 15,5 8,9 Z M1,5 V12 L8,16 15,12 V5 M8,9 V16" Stroke="#CDB4FF" StrokeThickness="1.5" StrokeLineJoin="Round" HorizontalAlignment="Left"/>
+                  <Viewbox HorizontalAlignment="Left" StretchDirection="DownOnly"><TextBlock x:Name="FleetLoot" FontSize="22" FontWeight="SemiBold" Text="—"/></Viewbox>
+                  <TextBlock Text="Loot units" Style="{StaticResource Sub}" Foreground="#D5C0FF"/>
+                </StackPanel>
+              </Border>
+              <Border x:Name="LossesCard" BorderThickness="1" CornerRadius="9" Background="#292237" BorderBrush="#493444" Margin="5,0,0,0">
+                <StackPanel VerticalAlignment="Center" Margin="10,0">
+                  <Path Data="M7,1 L1,6 5,8 2,13 M10,2 L14,6 10,8 13,13 8,11 M5,15 L8,4" Stroke="#FFAB96" StrokeThickness="1.6" StrokeLineJoin="Round" HorizontalAlignment="Left"/>
+                  <Viewbox HorizontalAlignment="Left" StretchDirection="DownOnly"><TextBlock x:Name="FleetLosses" FontSize="22" FontWeight="SemiBold" Text="—"/></Viewbox>
+                  <TextBlock Text="Ships lost" Style="{StaticResource Sub}" Foreground="#FFBDAA"/>
+                </StackPanel>
+              </Border>
+            </UniformGrid>
+          </Grid>
+          <Grid x:Name="CapacityPanel" Background="#0D1929" Visibility="Collapsed" Margin="0,0,0,9">
+            <Grid.RowDefinitions><RowDefinition Height="20"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="22"/><RowDefinition Height="5"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <DockPanel>
+              <TextBlock Style="{StaticResource Label}" Text="SUSTAINED PILOTS" ToolTip="Best four-minute observation over 30 days with this build, hardware and activity settings."/>
+              <Button x:Name="SimulationToggle" Style="{StaticResource Small}" Padding="8,0" Margin="9,-4,0,2" Height="19" FontSize="11.5"
+                      Visibility="Collapsed" DockPanel.Dock="Right" Background="#153641" BorderBrush="#2F5A67" Foreground="#84F3E0"
+                      AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="M5,0 L0,4 5,8" Stroke="#84F3E0" StrokeThickness="1.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                  <TextBlock x:Name="SimAction" Text="Simulation" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="LoadSpan" Style="{StaticResource Small}" Padding="6,0" Margin="7,-4,0,2" Height="19" FontSize="11.5"
+                      Visibility="Collapsed" Background="#1D2546" BorderBrush="#484578" Foreground="#CCBAFF"
+                      AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="M6,1 A5,5 0 1 1 5.99,1 M6,3 V6 L8.5,7" Stroke="#CCBAFF" StrokeThickness="1.3" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                  <TextBlock x:Name="SpanName" Text="5m" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+              <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Right" Margin="6,0,0,0">
+                <TextBlock x:Name="CapacityMode" Style="{StaticResource Sub}" HorizontalAlignment="Right"/>
+              </Viewbox>
+            </DockPanel>
+            <UniformGrid x:Name="CapacityCards" Rows="1" Grid.Row="1">
+              <Border x:Name="GroupedCard" Background="#0E2932" CornerRadius="9" Padding="9,2" Margin="0,0,5,0" BorderThickness="1" BorderBrush="#294359">
+                <StackPanel VerticalAlignment="Center">
+                  <DockPanel>
+                    <Path VerticalAlignment="Center" Margin="0,0,6,0" Fill="#69E9D6" Data="M7,1 h4 v4 h-4 Z M2,7 h4 v4 h-4 Z M12,7 h4 v4 h-4 Z"/>
+                    <TextBlock x:Name="GroupedTotal" DockPanel.Dock="Right" FontSize="18" FontWeight="SemiBold" Text="—"/>
+                    <TextBlock Style="{StaticResource Sub}" Text="Grouped" Foreground="#69E9D6" FontWeight="SemiBold"/>
+                  </DockPanel>
+                  <TextBlock x:Name="GroupedActive" Style="{StaticResource CapacityDetail}" FontSize="11.5" Text="Not measured yet" ToolTip="{Binding ToolTip, ElementName=GroupedCard}"/>
+                  <TextBlock x:Name="GroupedLoad" Style="{StaticResource Sub}" FontSize="11.5"/>
+                </StackPanel>
+              </Border>
+              <Border x:Name="SpreadCard" Background="#1D223D" CornerRadius="9" Padding="9,2" Margin="5,0,0,0" BorderThickness="1" BorderBrush="#294359">
+                <StackPanel VerticalAlignment="Center">
+                  <DockPanel>
+                    <Path VerticalAlignment="Center" Margin="0,0,6,0" Fill="#BEB1FF" Data="M0,1 h4 v4 h-4 Z M8,8 h4 v4 h-4 Z M18,2 h4 v4 h-4 Z"/>
+                    <TextBlock x:Name="SpreadTotal" DockPanel.Dock="Right" FontSize="18" FontWeight="SemiBold" Text="—"/>
+                    <TextBlock Style="{StaticResource Sub}" Text="Spread out" Foreground="#BEB1FF" FontWeight="SemiBold"/>
+                  </DockPanel>
+                  <TextBlock x:Name="SpreadActive" Style="{StaticResource CapacityDetail}" FontSize="11.5" Text="Not measured yet" ToolTip="{Binding ToolTip, ElementName=SpreadCard}"/>
+                  <TextBlock x:Name="SpreadLoad" Style="{StaticResource Sub}" FontSize="11.5"/>
+                </StackPanel>
+              </Border>
+            </UniformGrid>
+            <TextBlock x:Name="RecentLatency" Grid.Row="2" Visibility="Collapsed" TextAlignment="Center" Focusable="True"
+                       FontSize="12" Padding="0,3" Cursor="Help" ToolTipService.ShowsToolTipOnKeyboardFocus="True"
+                       ToolTipService.InitialShowDelay="300" ToolTipService.ShowDuration="30000">
+              <TextBlock.Style>
+                <Style TargetType="TextBlock" BasedOn="{StaticResource Sub}">
+                  <Setter Property="Foreground" Value="#BCD0E4"/>
+                  <Setter Property="Background" Value="Transparent"/>
+                  <Style.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True">
+                      <Setter Property="Background" Value="#162B40"/>
+                    </Trigger>
+                    <Trigger Property="IsKeyboardFocused" Value="True">
+                      <Setter Property="Background" Value="#1C364B"/>
+                      <Setter Property="TextDecorations" Value="Underline"/>
+                    </Trigger>
+                  </Style.Triggers>
+                </Style>
+              </TextBlock.Style>
+              <Run Text="Calls ≤150 ms&#x2003;"/><Run x:Name="RecentServer" FontWeight="SemiBold" Foreground="#5FF1D8"/><Run Text="&#x2002;·&#x2002;"/><Run x:Name="RecentQueue" FontWeight="SemiBold" Foreground="#BEB1FF"/><Run Text="&#x2003;"/><Run x:Name="RecentTime"/><Run FontFamily="Segoe UI Symbol" Text="&#x2002;&#x24D8;"/>
+            </TextBlock>
+            <Grid x:Name="CapacityHistory" Grid.Row="3" Margin="0,4,0,0" Visibility="Collapsed">
+              <Grid.RowDefinitions><RowDefinition Height="25"/><RowDefinition/></Grid.RowDefinitions>
+              <DockPanel>
+                <Button x:Name="LoadLatency" Style="{StaticResource Small}" Content="Latency p99" AutomationProperties.Name="Latency p99" Height="23" FontSize="11.5" Padding="7,0" ToolTip="Server round trips and local station queue waits in milliseconds. A dash means no samples."/>
+                <Button x:Name="LoadPilots" Style="{StaticResource Small}" Content="Pilots" Height="23" FontSize="11.5" Padding="7,0" ToolTip="Logged-in pilots and pilots active in the game"/>
+                <Button x:Name="LoadCpu" Style="{StaticResource Small}" Content="CPU" Height="23" FontSize="11.5" Padding="7,0" ToolTip="CPU usage on this host. The readout also shows available memory."/>
+                <Button x:Name="LoadRam" Style="{StaticResource Small}" Content="RAM" Height="23" FontSize="11.5" Padding="7,0" Visibility="Collapsed" ToolTip="Private RAM used by Player Bots and the emulator, in MiB. Excludes the market service and this window."/>
+                <Button x:Name="LoadDisk" Style="{StaticResource Small}" Content="Disk" Height="23" FontSize="11.5" Padding="7,0" Visibility="Collapsed" ToolTip="How often the database volume was busy across all apps. A dash means Windows did not report a reading."/>
+                <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Right" Margin="5,0,0,0">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock x:Name="LoadPrimary" Style="{StaticResource Sub}" FontSize="12" Foreground="#5FF1D8" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="LoadSecondary" Style="{StaticResource Sub}" FontSize="12" Margin="10,0,1,0" Foreground="#BEB1FF" FontWeight="SemiBold"/>
+                  </StackPanel>
+                </Viewbox>
+              </DockPanel>
+              <Grid x:Name="LoadHost" Grid.Row="1" ClipToBounds="True"/>
+            </Grid>
+            <DockPanel Grid.Row="4">
+              <TextBlock x:Name="CapacityTime" DockPanel.Dock="Right" Style="{StaticResource Sub}" Margin="8,0,0,0" FontSize="11.5"/>
+              <TextBlock x:Name="CapacityNote" Style="{StaticResource CapacityDetail}" Foreground="#D4E4F1" FontSize="12"/>
+            </DockPanel>
+            <Border Grid.Row="5" Background="#203448" CornerRadius="3">
+              <Border x:Name="CapacityProgress" CornerRadius="3">
+                <Border.RenderTransform><ScaleTransform ScaleX="0"/></Border.RenderTransform>
+                <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#52E4CE" Offset="0"/><GradientStop Color="#71CCF9" Offset=".57"/><GradientStop Color="#B9A1FF" Offset="1"/></LinearGradientBrush></Border.Background>
+              </Border>
+            </Border>
+            <TextBlock x:Name="CapacityRun" Grid.Row="6" Style="{StaticResource Sub}" FontSize="11.5" Height="18" Margin="0,3,0,0"/>
+          </Grid>
+          <Border Grid.Row="1" BorderBrush="#22344B" BorderThickness="0,1,0,0" Padding="0,9,0,0">
+            <DockPanel>
+              <Button x:Name="StopAI" Style="{StaticResource Small}" DockPanel.Dock="Right" Margin="10,0,0,0" IsEnabled="False" Content="Stop paid AI" ToolTip="Stop paid API calls until the pilot manager restarts"/>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock x:Name="AIStatus" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" FontSize="13" Foreground="#D4E4F1" Text="Paid AI"/>
+                <TextBlock x:Name="AICost" TextTrimming="CharacterEllipsis" Style="{StaticResource Sub}" FontSize="12" Text="Waiting for usage"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+        </Grid>
+      </Border>
+      <Border Grid.Row="3" Grid.Column="1" Style="{StaticResource Panel}">
+        <Grid Margin="0,0,0,9">
+          <Grid.RowDefinitions><RowDefinition Height="59"/><RowDefinition Height="28"/><RowDefinition/></Grid.RowDefinitions>
+          <Grid Margin="19,0,15,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="1.4*" MinWidth="145"/><ColumnDefinition Width="120"/></Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="Pilots" Style="{StaticResource Title}"/>
+                <TextBlock x:Name="RosterCount" Style="{StaticResource Sub}" Text="—"/>
+              </StackPanel>
+              <Button x:Name="CapsuleFilter" Height="43" Margin="14,0,0,0" Padding="9,0" Visibility="Collapsed"
+                      AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}">
+                <Button.Style>
+                  <Style TargetType="Button" BasedOn="{StaticResource Small}">
+                    <Setter Property="Foreground" Value="#FFD696"/>
+                    <Setter Property="BorderBrush" Value="#71583A"/>
+                    <Setter Property="Background" Value="#31291F"/>
+                    <Style.Triggers>
+                      <Trigger Property="Tag" Value="Quiet">
+                        <Setter Property="Foreground" Value="#AEC3DA"/>
+                        <Setter Property="BorderBrush" Value="#31475F"/>
+                        <Setter Property="Background" Value="#101F32"/>
+                      </Trigger>
+                      <Trigger Property="Tag" Value="Selected">
+                        <Setter Property="Foreground" Value="#9CFFEB"/>
+                        <Setter Property="BorderBrush" Value="#3B826F"/>
+                        <Setter Property="Background" Value="#19443F"/>
+                      </Trigger>
+                    </Style.Triggers>
+                  </Style>
+                </Button.Style>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                  <Path Stroke="{Binding Foreground, ElementName=CapsuleFilter}" StrokeThickness="1.4" StrokeLineJoin="Round"
+                        Data="M7,1 C3,1 1,6 1,10 C1,14 3,18 7,18 C11,18 13,14 13,10 C13,6 11,1 7,1 Z M4,9 Q7,7 10,9 L9,12 H5 Z"
+                        VerticalAlignment="Center" Margin="0,0,8,0"/>
+                  <StackPanel VerticalAlignment="Center">
+                    <TextBlock x:Name="CapsuleTotal" FontSize="12.5"/>
+                    <TextBlock x:Name="CapsuleSummary" FontSize="11.5" FontWeight="Normal" Margin="0,1,0,0"/>
+                  </StackPanel>
+                  <Path x:Name="CapsuleAction" Width="10" Stroke="{Binding Foreground, ElementName=CapsuleFilter}" StrokeThickness="1.4"
+                        VerticalAlignment="Center" Margin="9,0,0,0" Data="M1,0 L5,4 1,8"/>
+                </StackPanel>
+              </Button>
+            </StackPanel>
+            <Border Grid.Column="2" CornerRadius="8" BorderThickness="1" Background="#0A1422" Height="33" Margin="0,0,8,0">
+              <Border.Style>
+                <Style TargetType="Border">
+                  <Setter Property="BorderBrush" Value="#2B4057"/>
+                  <Style.Triggers><Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter Property="BorderBrush" Value="#78CBE6"/></Trigger></Style.Triggers>
+                </Style>
+              </Border.Style>
+              <Grid>
+                <Path Data="M11,6 A5,5 0 1 1 1,6 A5,5 0 1 1 11,6 M10,10 L15,15" Stroke="#89A7C3" StrokeThickness="1.4" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="9,0"/>
+                <TextBlock x:Name="SearchHint" Text="Search pilots" Margin="33,0,0,0" Style="{StaticResource Sub}" IsHitTestVisible="False"/>
+                <TextBox x:Name="Search" Margin="29,1,5,1" FontSize="13" VerticalContentAlignment="Center" BorderThickness="0" Background="Transparent" Foreground="#F1F7FC" CaretBrush="#D3F1FF" MaxLength="120" AutomationProperties.Name="Search pilots, activities, ships and systems" ToolTip="Search by pilot, slot, career, activity, system or ship (Ctrl+F)"/>
+              </Grid>
+            </Border>
+            <ComboBox x:Name="Filter" Grid.Column="3" Style="{StaticResource Filter}" Height="33" SelectedIndex="0" AutomationProperties.Name="Pilot status">
+              <ComboBoxItem Content="All statuses"/><ComboBoxItem Content="Online"/><ComboBoxItem Content="In space"/>
+              <ComboBoxItem Content="Docked"/><ComboBoxItem Content="Recalling" ToolTip="Returning pilots, including offline pilots with a pending recall"/><ComboBoxItem Content="Paused"/><ComboBoxItem Content="Offline"/>
+              <ComboBoxItem Content="Active"/><ComboBoxItem x:Name="CapsuleOption" Content="In capsule"/><ComboBoxItem Content="Trading"/>
+              <ComboBoxItem Content="Idle" ToolTip="Online without recent work reported. Excludes paused and recalling pilots."/>
+              <ComboBoxItem x:Name="RecoveryOption" Content="Recovering" Visibility="Collapsed" ToolTip="Online pilots awaiting a PvP check or recovering after a ship loss."/>
+              <ComboBoxItem x:Name="FactoryOption" Content="Factory" Visibility="Collapsed" ToolTip="Pilots with a manufacturing report, including plans and quotes."/>
+              <ComboBoxItem x:Name="ListedOption" Content="Loot listed" Visibility="Collapsed" ToolTip="Pilots with an open sell order for traced NPC loot at their last market check."/>
+              <ComboBoxItem x:Name="SoldOption" Content="Loot sold" Visibility="Collapsed" ToolTip="Pilots with a wallet receipt from selling traced NPC loot this run."/>
+              <ComboBoxItem x:Name="SecurityOption" Content="Security" Visibility="Collapsed" ToolTip="Online pilots visiting or working for a Security agent."/>
+              <ComboBoxItem x:Name="DistributionOption" Content="Distribution" Visibility="Collapsed" ToolTip="Online pilots visiting or working for a Distribution agent."/>
+              <ComboBoxItem x:Name="MissionsOption" Content="Paid missions" Visibility="Collapsed" ToolTip="Pilots who collected at least one agent payment during this run."/>
+            </ComboBox>
+          </Grid>
+          <Border Grid.Row="1" Background="#111F31" BorderBrush="#1D3046" BorderThickness="0,1">
+            <Grid Margin="21,0,20,0">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="1.2*"/><ColumnDefinition/><ColumnDefinition Width=".9*"/></Grid.ColumnDefinitions>
+              <TextBlock Style="{StaticResource Label}" Text="PILOT"/>
+              <TextBlock Style="{StaticResource Label}" Grid.Column="1" Text="ACTIVITY"/>
+              <TextBlock Grid.Column="2" Text="SYSTEM / SHIP">
+                <TextBlock.Style>
+                  <Style TargetType="TextBlock" BasedOn="{StaticResource Label}">
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding Visibility, ElementName=FilterSystem}" Value="Visible">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </TextBlock.Style>
+              </TextBlock>
+              <Button x:Name="FilterSystem" Grid.Column="2" Visibility="Collapsed" Style="{StaticResource Small}"
+                      Foreground="#A4F4E8" Background="#163638" BorderBrush="#3B746B" Height="24" Margin="-6,0,4,0"
+                      Padding="6,0" HorizontalAlignment="Left" AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}">
+                <DockPanel>
+                  <Path Data="M0,0 L7,7 M7,0 L0,7" DockPanel.Dock="Right" Stroke="#96E6DD" StrokeThickness="1.35" VerticalAlignment="Center" Margin="7,0,0,0"/>
+                  <TextBlock x:Name="SystemFilterName" TextTrimming="CharacterEllipsis"/>
+                </DockPanel>
+              </Button>
+              <TextBlock Style="{StaticResource Label}" Grid.Column="3" Text="WALLET · ISK" HorizontalAlignment="Right"/>
+            </Grid>
+          </Border>
+          <ListBox Grid.Row="2" x:Name="Roster" Tag="50" Style="{StaticResource Rows}" AutomationProperties.Name="Pilot roster">
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <Grid Height="{Binding Tag, RelativeSource={RelativeSource AncestorType={x:Type ListBox}}}" Margin="17,0,14,0">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="1.2*"/><ColumnDefinition/><ColumnDefinition Width=".9*"/></Grid.ColumnDefinitions>
+                  <Border Grid.ColumnSpan="4" Margin="-16,0,-13,0" Background="{Binding FillSignal}" Opacity=".15" IsHitTestVisible="False"/>
+                  <DockPanel Margin="0,0,11,0">
+                    <Ellipse Width="7" Height="7" VerticalAlignment="Top" Margin="0,14,10,0">
+                      <Ellipse.Style>
+                        <Style TargetType="Ellipse">
+                          <Setter Property="Fill" Value="#7B8CA4"/>
+                          <Style.Triggers>
+                            <DataTrigger Binding="{Binding State}" Value="In space"><Setter Property="Fill" Value="#5FF1D8"/></DataTrigger>
+                            <DataTrigger Binding="{Binding State}" Value="Docked"><Setter Property="Fill" Value="#FFC470"/></DataTrigger>
+                            <DataTrigger Binding="{Binding State}" Value="Recalling"><Setter Property="Fill" Value="#89BBFF"/></DataTrigger>
+                            <DataTrigger Binding="{Binding State}" Value="Paused"><Setter Property="Fill" Value="#D2A8FC"/></DataTrigger>
+                          </Style.Triggers>
+                        </Style>
+                      </Ellipse.Style>
+                    </Ellipse>
+                    <StackPanel VerticalAlignment="Center">
+                      <TextBlock FontWeight="SemiBold" FontSize="13.5" Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" ToolTip="{Binding MarketHint}"/>
+                      <TextBlock Style="{StaticResource Sub}" Text="{Binding RoleSummary}" ToolTip="{Binding RoleSummary}" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                    </StackPanel>
+                  </DockPanel>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock Text="{Binding Occupation}" TextTrimming="CharacterEllipsis" FontSize="13.5" ToolTip="{Binding Occupation}"/>
+                    <TextBlock Style="{StaticResource Sub}" Text="{Binding StatusLine}" ToolTip="{Binding StatusLine}" Margin="0,2,0,0"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="0,0,8,0">
+                    <TextBlock Text="{Binding Location}" TextTrimming="CharacterEllipsis" FontSize="13.5" ToolTip="{Binding Location}"/>
+                    <TextBlock Style="{StaticResource Sub}" Text="{Binding ship}" ToolTip="{Binding ship}" Margin="0,2,0,0"/>
+                  </StackPanel>
+                  <TextBlock Grid.Column="3" FontFamily="Segoe UI" FontSize="13.5" VerticalAlignment="Center" HorizontalAlignment="Right" Text="{Binding WalletText}" TextTrimming="CharacterEllipsis" ToolTip="{Binding WalletHint}"/>
+                </Grid>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <StackPanel Grid.Row="2" x:Name="NoRoster" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <TextBlock x:Name="NoRosterText" Style="{StaticResource Sub}" FontSize="14" Text="Waiting for the pilot roster"/>
+            <Button x:Name="ClearFilters" Style="{StaticResource Small}" Content="Clear filters" HorizontalAlignment="Center" Margin="0,10,0,0" Visibility="Collapsed"/>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <Border Grid.Row="3" Grid.Column="3" Style="{StaticResource Panel}">
+        <Grid Margin="0,0,0,8">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+          <Grid x:Name="EventHeader" Margin="19,0" Height="57">
+            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <StackPanel VerticalAlignment="Center">
+              <TextBlock x:Name="ActivityTitle" Style="{StaticResource Title}" Text="Recent activity"/>
+              <StackPanel x:Name="MarketPages" Orientation="Horizontal" Visibility="Collapsed" Margin="0,2,0,1">
+                <Button x:Name="FillsPage" Style="{StaticResource Small}" Padding="8,0" Height="25" Content="Fills" ToolTip="Confirmed wallet transactions"/>
+                <Button x:Name="PricesPage" Style="{StaticResource Small}" Padding="8,0" Height="25" Content="Prices" Margin="4,0,0,0" Visibility="Collapsed"
+                        ToolTip="Compare confirmed buys or sales of the same item at one station"/>
+                <Button x:Name="OrdersPage" Style="{StaticResource Small}" Padding="8,0" Height="25" Content="Orders" Margin="4,0" ToolTip="Buy and sell orders at the last check"/>
+                <Button x:Name="StockPage" Style="{StaticResource Small}" Padding="8,0" Height="25" Content="Stock" ToolTip="Ore and minerals last seen in pilot hangars"/>
+                <Button x:Name="DepthPage" Style="{StaticResource Small}" Padding="7,0" Height="25" Content="Depth" Margin="4,0,0,0" Visibility="Collapsed"
+                        ToolTip="Supply and demand from pilot orders"/>
+              </StackPanel>
+              <TextBlock x:Name="MarketSummary" Style="{StaticResource Sub}" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
+            </StackPanel>
+            <Button x:Name="MarketToggle" IsEnabled="False" Grid.Column="1" Style="{StaticResource Small}" Foreground="#91EEDD" Background="#102B39" BorderBrush="#325C6A"
+                    ToolTip="See confirmed trades, orders and hangars" AutomationProperties.Name="Switch between activity and the market">
+              <StackPanel Orientation="Horizontal">
+                <Path Stroke="#87EAD6" StrokeThickness="1.5" StrokeLineJoin="Round" Data="M0,11 L4,7 7,9 14,2 M9,2 H14 V7" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                <TextBlock x:Name="MarketLabel" Text="Market"/>
+              </StackPanel>
+            </Button>
+          </Grid>
+          <StackPanel x:Name="Details" Margin="16,14,16,4" Visibility="Collapsed">
+            <DockPanel>
+              <Button x:Name="Back" Style="{StaticResource Small}" Width="29" Padding="0" Margin="0,0,9,0" ToolTip="Back to recent activity (Esc)" AutomationProperties.Name="Back to recent activity">
+                <Path Data="M6,0 L0,6 6,12 M0,6 H13" Stroke="#CBE5FA" StrokeThickness="1.5"/>
+              </Button>
+              <Button x:Name="Recall" DockPanel.Dock="Right" Style="{StaticResource Small}" IsEnabled="False" Content="Recall" ToolTip="Dock at the nearest reachable permitted station and pause until resumed"/>
+              <Button x:Name="Pause" DockPanel.Dock="Right" Style="{StaticResource Small}" Margin="6,0" IsEnabled="False" Content="Pause"/>
+              <Button x:Name="Follow" DockPanel.Dock="Right" Style="{StaticResource Small}" IsEnabled="False" Margin="5,0,0,0" Padding="8,0"
+                      Background="#102A36" BorderBrush="#2D616A" Foreground="#8CECD9" AutomationProperties.Name="Follow on map">
+                <StackPanel Orientation="Horizontal">
+                  <Path Data="M2,7 A5,5 0 1 1 12,7 A5,5 0 1 1 2,7 M0,7 H4 M10,7 H14 M7,0 V4 M7,10 V14" Stroke="#7BEEDF" StrokeThickness="1.2" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                  <TextBlock x:Name="FollowAction" Text="Follow"/>
+                </StackPanel>
+              </Button>
+              <TextBlock x:Name="PilotName" Style="{StaticResource Title}" FontSize="17"/>
+            </DockPanel>
+            <TextBlock x:Name="PilotIdentity" Style="{StaticResource Sub}" Margin="0,4,0,6"/>
+            <Border x:Name="SafetyReport" Visibility="Collapsed" Background="#31291F" CornerRadius="7" Margin="0,0,0,5" Padding="8,3">
+              <StackPanel>
+                <DockPanel x:Name="CapsuleReport" Visibility="Collapsed">
+                  <TextBlock Text="CAPSULE" Style="{StaticResource Label}" Foreground="#E9B575" Margin="0,0,9,0"/>
+                  <TextBlock x:Name="CapsuleActivity" TextTrimming="CharacterEllipsis" Foreground="#FFE2B0" FontSize="13"
+                             VerticalAlignment="Center" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                </DockPanel>
+                <DockPanel x:Name="RecoveryReport" Visibility="Collapsed">
+                  <Path Data="M7,1 A6,6 0 1 1 6.99,1 M7,3.5 V7 L10,8.5" Stroke="#FFCF8D" StrokeThickness="1.4" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                  <TextBlock x:Name="RecoveryClock" Style="{StaticResource CapacityDetail}" FontWeight="SemiBold" Foreground="#FFDA9D"
+                             AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
+                </DockPanel>
+              </StackPanel>
+            </Border>
+            <UniformGrid Rows="1" Margin="0,0,0,1">
+              <StackPanel><TextBlock Style="{StaticResource Label}" Text="WALLET · ISK"/><TextBlock x:Name="PilotWallet" Style="{StaticResource Figure}" FontSize="14.5"/></StackPanel>
+              <StackPanel><TextBlock Style="{StaticResource Label}" Text="WALLET IN"/><TextBlock x:Name="PilotEarned" Style="{StaticResource Figure}" FontSize="14.5" Foreground="#80E8D9"/></StackPanel>
+              <StackPanel><TextBlock Style="{StaticResource Label}" Text="WALLET OUT"/><TextBlock x:Name="PilotSpent" Style="{StaticResource Figure}" FontSize="14.5"/></StackPanel>
+            </UniformGrid>
+            <Grid Margin="0,0,0,3">
+              <Border x:Name="PilotFill" Margin="-4,-1" CornerRadius="4" Opacity=".18" IsHitTestVisible="False"/>
+              <DockPanel>
+                <Button x:Name="PilotFactory" DockPanel.Dock="Right" Style="{StaticResource SimTab}" Height="22" Margin="4,0,0,0" Visibility="Collapsed" Background="#242341" Foreground="#D6CAFF" BorderBrush="#4F4778">
+                  <StackPanel Orientation="Horizontal">
+                    <Rectangle Width="11" Height="12" Fill="{StaticResource FactoryMark}" Margin="0,0,5,0"/>
+                    <TextBlock x:Name="PilotPhase"/>
+                    <Path Data="M0,0 L3,3 0,6" Stroke="#BDA4F6" StrokeThickness="1.4" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                  </StackPanel>
+                </Button>
+                <TextBlock x:Name="PilotMarket" Style="{StaticResource CapacityDetail}" AutomationProperties.HelpText="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
+              </DockPanel>
+            </Grid>
+            <Border x:Name="PilotMissions" Visibility="Collapsed" Background="#192A38" BorderBrush="#324654" BorderThickness="1" Margin="0,1,0,5" Padding="7,4" CornerRadius="5">
+              <DockPanel>
+                <Path Data="M7,0 L14,7 7,14 0,7 Z M4,7 L6,9 10,5" Stroke="#FFD49D" StrokeThickness="1.3" StrokeLineJoin="Round" VerticalAlignment="Center" Margin="1,0,7,0"/>
+                <Viewbox HorizontalAlignment="Left" StretchDirection="DownOnly">
+                  <TextBlock x:Name="PilotPaid" FontSize="12" Foreground="#FAD5A6" FontWeight="SemiBold"/>
+                </Viewbox>
+              </DockPanel>
+            </Border>
+            <DockPanel>
+              <TextBlock Text="HISTORY" Style="{StaticResource Label}"/>
+              <TextBlock x:Name="PilotState" Style="{StaticResource Sub}" HorizontalAlignment="Right" Margin="8,0,0,0"/>
+            </DockPanel>
+          </StackPanel>
+          <ListBox x:Name="Events" Grid.Row="1" Style="{StaticResource Rows}" ItemTemplate="{StaticResource EventRow}" AutomationProperties.Name="Recent pilot events"/>
+          <ListBox x:Name="Receipts" Grid.Row="1" Style="{StaticResource Rows}" ItemTemplate="{StaticResource MarketRow}" Visibility="Collapsed" AutomationProperties.Name="Pilot market activity"/>
+          <ListBox x:Name="Prices" Grid.Row="1" Style="{StaticResource Rows}" Tag="47" Visibility="Collapsed"
+                   AutomationProperties.Name="Station prices" AutomationProperties.HelpText="Select a row for its station, fill count, volume and price range. Escape clears the selection.">
+            <!-- Recycled rows may retain a maximised window's measured
+                 width when the owner restores it. Keep the price in view. -->
+            <ListBox.ItemContainerStyle>
+              <Style TargetType="ListBoxItem" BasedOn="{StaticResource RowItem}">
+                <Setter Property="HorizontalAlignment" Value="Left"/>
+                <Setter Property="Width" Value="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType={x:Type ScrollViewer}}}"/>
+              </Style>
+            </ListBox.ItemContainerStyle>
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <StackPanel Margin="16,0,15,0" Background="Transparent" ToolTip="{Binding Detail}">
+                  <Grid Height="{Binding Tag, RelativeSource={RelativeSource AncestorType={x:Type ListBox}}}">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="1.55*"/><ColumnDefinition Width="1*" MinWidth="82" MaxWidth="144"/>
+                      <ColumnDefinition Width="1.12*" MinWidth="103" MaxWidth="148"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,9,0">
+                      <TextBlock Text="{Binding item}" Style="{StaticResource Figure}" FontSize="13.5" Margin="0,0,0,2"/>
+                      <DockPanel>
+                        <Border x:Name="Badge" DockPanel.Dock="Left" CornerRadius="4" Background="#173C40" Margin="0,0,6,0" Width="34">
+                          <TextBlock x:Name="Side" Text="{Binding Side}" HorizontalAlignment="Center" Style="{StaticResource Label}" FontSize="10" Foreground="#79EFDC"/>
+                        </Border>
+                        <TextBlock x:Name="PriceLocation" Text="{Binding Place}" Style="{StaticResource Sub}" FontSize="12"/>
+                      </DockPanel>
+                    </StackPanel>
+                    <Image Grid.Column="1" Source="{Binding Sparkline}" Height="33" Stretch="Uniform" IsHitTestVisible="False"/>
+                    <StackPanel Grid.Column="2" Margin="6,0,0,0" VerticalAlignment="Center">
+                      <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Right">
+                        <TextBlock Text="{Binding UnitPrice}" Style="{StaticResource Figure}" FontSize="13.5" Margin="0"/>
+                      </Viewbox>
+                      <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Right" Margin="0,1,0,0">
+                        <TextBlock Text="{Binding Movement}" Style="{StaticResource Sub}" Foreground="{Binding Direction}" FontWeight="SemiBold"/>
+                      </Viewbox>
+                    </StackPanel>
+                  </Grid>
+                  <StackPanel x:Name="PriceInfo" Visibility="Collapsed" Margin="0,0,0,9">
+                    <TextBlock Text="{Binding Place}" FontSize="12.5" Foreground="#E1EEFF" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Summary}" FontSize="12" Foreground="#B5CBE4" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Range}" FontSize="12" Foreground="#B5CBE4" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </StackPanel>
+                <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding buy}" Value="False">
+                    <Setter TargetName="Badge" Property="Background" Value="#353355"/>
+                    <Setter TargetName="Side" Property="Foreground" Value="#C8B0FF"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType={x:Type ListBoxItem}}}" Value="True">
+                    <Setter TargetName="PriceInfo" Property="Visibility" Value="Visible"/>
+                    <Setter TargetName="PriceLocation" Property="Text" Value="{Binding First}"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <ListBox x:Name="Depth" Grid.Row="1" Style="{StaticResource Rows}" Visibility="Collapsed"
+                   AutomationProperties.Name="Supply and demand" AutomationProperties.HelpText="Select an item to see the highest bid and lowest ask with their stations. Escape clears the selection.">
+            <ListBox.ItemContainerStyle>
+              <Style TargetType="ListBoxItem" BasedOn="{StaticResource RowItem}">
+                <Setter Property="HorizontalAlignment" Value="Left"/>
+                <Setter Property="Width" Value="{Binding ViewportWidth, RelativeSource={RelativeSource AncestorType={x:Type ScrollViewer}}}"/>
+              </Style>
+            </ListBox.ItemContainerStyle>
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <StackPanel Margin="16,6,15,6" Background="Transparent" ToolTip="{Binding Detail}">
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding item}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+                    <TextBlock Grid.Column="1" Text="{Binding Participants}" Style="{StaticResource Sub}" FontSize="12"/>
+                  </Grid>
+                  <Grid Margin="0,5,0,4" Height="4">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="{Binding bids.Width}"/><ColumnDefinition Width="{Binding asks.Width}"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Background="#59DDCC" CornerRadius="2"/>
+                    <Border Grid.Column="1" Background="#AC91FB" CornerRadius="2"/>
+                  </Grid>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding Wanted}" FontSize="12" Foreground="#76F5DD" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Grid.Column="1" Text="{Binding Offered}" FontSize="12" Foreground="#C4B2FF" TextAlignment="Right" TextTrimming="CharacterEllipsis"/>
+                  </Grid>
+                  <StackPanel x:Name="DepthInfo" Visibility="Collapsed" Margin="0,5,0,4">
+                    <TextBlock Text="{Binding Count}" FontSize="12" Foreground="#B5CBE4"/>
+                    <TextBlock Text="{Binding Bid}" Margin="0,5,0,0" FontSize="12" Foreground="#A0F6E6" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Ask}" Margin="0,5,0,0" FontSize="12" Foreground="#D2C3FF" TextWrapping="Wrap"/>
+                  </StackPanel>
+                </StackPanel>
+                <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType={x:Type ListBoxItem}}}" Value="True">
+                    <Setter TargetName="DepthInfo" Property="Visibility" Value="Visible"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <TextBlock x:Name="NoEvents" Grid.Row="1" HorizontalAlignment="Center" TextAlignment="Center" Style="{StaticResource Sub}" Text="No events reported yet" FontSize="14"/>
+        </Grid>
+      </Border>
+
+      <DockPanel Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="3" Margin="3,0">
+        <TextBlock DockPanel.Dock="Right" x:Name="Performance" Margin="18,0,0,0" ToolTipService.ShowsToolTipOnKeyboardFocus="True" ToolTipService.ShowDuration="20000">
+          <TextBlock.Style>
+            <Style TargetType="TextBlock" BasedOn="{StaticResource Sub}">
+              <Style.Triggers>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                  <Setter Property="Foreground" Value="#9CFFEB"/><Setter Property="TextDecorations" Value="Underline"/>
+                </Trigger>
+              </Style.Triggers>
+            </Style>
+          </TextBlock.Style>
+        </TextBlock>
+        <TextBlock x:Name="Notice" Style="{StaticResource Sub}" Foreground="#A7C0D6" AutomationProperties.LiveSetting="Polite"/>
+      </DockPanel>
+    </Grid>
+  </Viewbox>
+</Window>

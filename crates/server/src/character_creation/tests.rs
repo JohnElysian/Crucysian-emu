@@ -371,7 +371,7 @@ async fn source_shaped_creation_rpc_is_atomic_and_durable() -> Result<()> {
         (character, location.station_id, location.station_id)
     );
     assert_eq!(kind, choice.ship_type_id);
-    assert_eq!(balance, 0);
+    assert_eq!(balance, 500_000);
     assert!(appearance > 0 && portrait > 0);
     assert_eq!(receipts, 1);
     Ok(())

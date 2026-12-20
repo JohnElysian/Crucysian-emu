@@ -11,7 +11,7 @@ use crate::{
     inventory::InventoryItem, item_moves::{self, MoveReceipt, RelocatedItem},
     player_corporations::{LedgerEntry, Party, character_party, ledger_move, sink_party, skill_level, treasury_party},
 };
-use crucysian_domain::{flags, ids};
+use crucysian_domain::{clock, flags, ids};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{collections::HashMap, sync::Arc};
 
@@ -34,6 +34,15 @@ const MAX_DURATION_DAYS: u32 = 90;
 /// `const.mktModificationDelay` (01750:2906): how long an order stands before its owner
 /// may change it.
 const MODIFICATION_DELAY_SECONDS: i64 = 300;
+
+// The server stamps the request once. Its order book, price history, wallet
+// and inventory must agree on the instant, including across a UTC day change.
+fn market_stamp(at: u64) -> Result<String> {
+    let nanos = i128::from(clock::unix_seconds(at)) * 1_000_000_000
+        + i128::from(at % clock::FILETIME_SECOND) * 100;
+    market_common::rfc3339_at(nanos).ok_or(Error::Invalid("market timestamp"))
+}
+
 /// `const.mktMinimumFee`, `marketCommissionPercentage` and `mktTransactionTax`.
 const MINIMUM_FEE_MINOR: i64 = 100 * 100;
 const COMMISSION: f64 = 0.01;
@@ -297,12 +306,17 @@ impl Storage {
 
     /// Standing orders whose days are up.
     pub fn expired_market_orders(&self) -> Result<Vec<i64>> {
-        self.read(|db| {
+        self.expired_market_orders_at(clock::filetime_now().map_err(|_| Error::Invalid("market clock"))?)
+    }
+
+    fn expired_market_orders_at(&self, at: u64) -> Result<Vec<i64>> {
+        let now = market_stamp(at)?;
+        self.read(move |db| {
             let mut query = db.prepare_cached(
                 "SELECT order_id FROM market_orders WHERE source='player' AND state='open'
-                 AND julianday(issued_at)+duration_days<=julianday('now') LIMIT ?1",
+                 AND julianday(issued_at)+duration_days<=julianday(?2) LIMIT ?1",
             )?;
-            let rows = query.query_map([EXPIRED_PER_SWEEP], |r| r.get(0))?;
+            let rows = query.query_map((EXPIRED_PER_SWEEP, now), |r| r.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -311,7 +325,7 @@ impl Storage {
     pub fn expire_market_order(&self, order: i64, at: u64) -> Result<Option<Traded>> {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some(standing) = read_order(&tx, order, true)? else {
+            let Some(standing) = read_order(&tx, order, Some(&market_stamp(at)?))? else {
                 return Ok(None);
             };
             let place = station_place(&tx, standing.station)?;
@@ -424,14 +438,14 @@ fn station_place(tx: &Transaction<'_>, station: i64) -> Result<Place> {
     }
     Ok(place)
 }
-fn read_order(tx: &Transaction<'_>, order: i64, due_only: bool) -> Result<Option<Standing>> {
+fn read_order(tx: &Transaction<'_>, order: i64, due_at: Option<&str>) -> Result<Option<Standing>> {
     Ok(tx
         .prepare_cached(
             "SELECT owner_id,station_id,type_id,price,vol_remaining,escrow,bid,range_value,min_volume,issued_at
              FROM market_orders WHERE order_id=?1 AND state='open' AND source='player' AND is_corp=0 AND vol_remaining>0
-               AND (NOT ?2 OR julianday(issued_at)+duration_days<=julianday('now'))",
+               AND (?2 IS NULL OR julianday(issued_at)+duration_days<=julianday(?2))",
         )?
-        .query_row((order, due_only), |r| {
+        .query_row((order, due_at), |r| {
             Ok(Standing {
                 order,
                 pilot: r.get(0)?,
@@ -449,7 +463,7 @@ fn read_order(tx: &Transaction<'_>, order: i64, due_only: bool) -> Result<Option
         .optional()?)
 }
 fn own_order(tx: &Transaction<'_>, trader: &Trader, order: i64) -> Result<Standing> {
-    read_order(tx, order, false)?
+    read_order(tx, order, None)?
         .filter(|standing| standing.pilot as u64 == trader.character)
         .ok_or(Error::NotFound)
 }
@@ -636,7 +650,7 @@ impl<'t, 'c> Market<'t, 'c> {
             quote_changed: false,
         };
         traded.pilot(actor);
-        Ok(Self { tx, trader, actor, type_id, region, now: market_common::now_rfc3339(), traded })
+        Ok(Self { tx, trader, actor, type_id, region, now: market_stamp(trader.at)?, traded })
     }
 
     /// Trade with every standing order this one meets, best first. Answers what is left.
@@ -676,15 +690,23 @@ impl<'t, 'c> Market<'t, 'c> {
     /// with themselves.
     fn offers(&self, buying: bool, limit_minor: i64, place: &Place, range: i32) -> Result<Vec<Offer>> {
         let mut found = Vec::new();
-        let seeds = if buying {
-            "SELECT station_id,solar_system_id,price,quantity FROM seed_stock
-             WHERE region_id=?1 AND type_id=?2 AND price<=?3 AND quantity>0"
-        } else {
-            "SELECT station_id,solar_system_id,price,quantity FROM seed_buy_orders
-             WHERE region_id=?1 AND type_id=?2 AND price>=?3 AND quantity>0"
+        // Seeded bids never collect remotely. For those and local purchases
+        // use the seed table's (station_id, type_id) primary key directly.
+        // Player bids below still have their own individual pickup ranges.
+        let seeds = match (buying, range) {
+            (false, _) => "SELECT station_id,solar_system_id,price,quantity FROM seed_buy_orders
+                WHERE region_id=?1 AND type_id=?2 AND price>=?3 AND quantity>0 AND station_id=?4",
+            (true, RANGE_STATION) => "SELECT station_id,solar_system_id,price,quantity FROM seed_stock
+                WHERE region_id=?1 AND type_id=?2 AND price<=?3 AND quantity>0 AND station_id=?4",
+            (true, _) => "SELECT station_id,solar_system_id,price,quantity FROM seed_stock
+                WHERE region_id=?1 AND type_id=?2 AND price<=?3 AND quantity>0",
         };
         let mut query = self.tx.prepare_cached(seeds)?;
-        let mut rows = query.query((self.region, self.type_id, isk(limit_minor)))?;
+        let mut rows = if buying && range != RANGE_STATION {
+            query.query((self.region, self.type_id, isk(limit_minor)))?
+        } else {
+            query.query((self.region, self.type_id, isk(limit_minor), place.station))?
+        };
         while let Some(r) = rows.next()? {
             let (station, system): (i64, u32) = (r.get(0)?, r.get(1)?);
             // The seeded buyers collect only at their own station.
@@ -704,15 +726,15 @@ impl<'t, 'c> Market<'t, 'c> {
             "SELECT order_id,owner_id,station_id,solar_system_id,price,vol_remaining,min_volume,range_value,issued_at
              FROM market_orders WHERE region_id=?1 AND type_id=?2 AND bid=0 AND state='open' AND price<=?3
                AND is_corp=0 AND vol_remaining>0 AND owner_id<>?4
-               AND julianday(issued_at)+duration_days>julianday('now')"
+               AND julianday(issued_at)+duration_days>julianday(?5)"
         } else {
             "SELECT order_id,owner_id,station_id,solar_system_id,price,vol_remaining,min_volume,range_value,issued_at
              FROM market_orders WHERE region_id=?1 AND type_id=?2 AND bid=1 AND state='open' AND price>=?3
                AND is_corp=0 AND vol_remaining>0 AND owner_id<>?4
-               AND julianday(issued_at)+duration_days>julianday('now')"
+               AND julianday(issued_at)+duration_days>julianday(?5)"
         };
         let mut query = self.tx.prepare_cached(standing)?;
-        let mut rows = query.query((self.region, self.type_id, isk(limit_minor), self.actor))?;
+        let mut rows = query.query((self.region, self.type_id, isk(limit_minor), self.actor, &self.now))?;
         while let Some(r) = rows.next()? {
             let (station, system): (i64, u32) = (r.get(2)?, r.get(3)?);
             let range = if buying { range } else { r.get(7)? };
@@ -789,7 +811,7 @@ impl<'t, 'c> Market<'t, 'c> {
             Dealer::Seed => npc,
             Dealer::Pilot(pilot) => character_party(self.tx, pilot)?,
             Dealer::Standing { order, pilot } => {
-                let Some(standing) = read_order(self.tx, order, false)? else {
+                let Some(standing) = read_order(self.tx, order, None)? else {
                     return Ok(false);
                 };
                 let put_aside = share(standing.escrow_minor, quantity, standing.remaining);

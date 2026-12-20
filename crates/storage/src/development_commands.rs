@@ -641,14 +641,14 @@ mod tests {
                     receipt.wallet,
                     Some(WalletGrant {
                         delta_minor_units: 12345,
-                        balance_before: 0,
-                        balance_after: 12345
+                        balance_before: 500_000,
+                        balance_after: 512_345
                     })
                 );
                 Ok(Publication::new(publish))
             })
             .map_err(|_| Error::Invalid("wallet grant fixture failed"))?;
-        assert_eq!(db.wallet_balance(created.character_id)?, 12345);
+        assert_eq!(db.wallet_balance(created.character_id)?, 512_345);
         assert_eq!(counts.prepared.load(Ordering::Acquire), 1);
         assert_eq!(counts.committed.load(Ordering::Acquire), 0);
         applied.publication.unwrap().commit();
@@ -659,7 +659,7 @@ mod tests {
             .map_err(|_| Error::Invalid("wallet replay fixture failed"))?;
         assert!(replay.receipt.replayed);
         assert!(replay.publication.is_none());
-        assert_eq!(db.wallet_balance(created.character_id)?, 12345);
+        assert_eq!(db.wallet_balance(created.character_id)?, 512_345);
         let mut wrong = first.clone();
         wrong.kind = CommandKind::GrantIsk { minor_units: 12346 };
         assert!(
@@ -675,7 +675,7 @@ mod tests {
             .execute_development_command(next, move |_| Ok(Publication::new(publish)))
             .map_err(|_| Error::Invalid("second issuance failed"))?;
         second.publication.unwrap().commit();
-        assert_eq!(db.wallet_balance(created.character_id)?, 24690);
+        assert_eq!(db.wallet_balance(created.character_id)?, 524_690);
         let conn = Connection::open(&path)?;
         assert_eq!(
             conn.prepare_cached("SELECT count(*),sum(delta_minor_units) FROM development_wallet_entries")?.query_row([],
@@ -875,7 +875,7 @@ mod tests {
             db.execute_development_command::<Publication, _>(base, |_| panic!("fenced callback"))
                 .is_err()
         );
-        assert_eq!(db.wallet_balance(created.character_id)?, 0);
+        assert_eq!(db.wallet_balance(created.character_id)?, 500_000);
         drop(guard);
         db.flush()?;
         db.shutdown()

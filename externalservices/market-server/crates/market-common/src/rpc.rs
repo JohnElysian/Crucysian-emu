@@ -8,7 +8,8 @@ use std::{io::{Read, Write}, net::SocketAddr, sync::{Arc, Mutex}, time::Duration
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::Semaphore,
+    sync::{Semaphore, SemaphorePermit},
+    time::{Instant, timeout_at},
 };
 
 const FRAME_MAGIC: &[u8; 4] = b"MRP2";
@@ -18,6 +19,21 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const AUTHENTICATION_LABEL: &[u8] = b"crucysian-market-rpc-v1\0";
 const CONNECTION_LIMIT: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(4);
+// The market child reads a snapshot of the live game database. On a busy
+// mechanical disk a flush can hold up one read for 5–8 seconds. Keep queue,
+// connect and send bounded by the normal deadline. Only an already submitted
+// snapshot may finish later, without a resend or a fallback to an older cached quote.
+const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub struct ReadTimeout;
+
+impl std::fmt::Display for ReadTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Market snapshot timed out")
+    }
+}
+impl std::error::Error for ReadTimeout {}
 
 pub struct Client {
     address: SocketAddr,
@@ -31,12 +47,64 @@ impl Client {
     }
 
     pub async fn query<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
-        tokio::time::timeout(REQUEST_DEADLINE, self.request(method, params))
-            .await.context("Market server did not answer")?
+        let snapshot = matches!(
+            method,
+            "GetOrders"
+                | "GetRegionBest"
+                | "GetSystemAsks"
+                | "GetStationAsks"
+                | "GetHistory"
+                | "GetOwnerOrders"
+        );
+        let start = Instant::now();
+        let receive_by = start
+            + if snapshot {
+                SNAPSHOT_DEADLINE
+            } else {
+                REQUEST_DEADLINE
+            };
+        let expired = |elapsed| {
+            let error = anyhow::Error::new(elapsed);
+            if snapshot {
+                error.context(ReadTimeout)
+            } else {
+                error.context("Market server did not answer")
+            }
+        };
+        let (_slot, mut stream) = timeout_at(start + REQUEST_DEADLINE, self.submit(method, params))
+            .await
+            .map_err(expired)??;
+        let frame = timeout_at(receive_by, read_frame(&mut stream))
+            .await
+            .map_err(expired)??
+            .context("Market server disconnected")?;
+        let response: Value = serde_json::from_str(&frame)?;
+        ensure!(
+            response["id"] == 1,
+            "Market reply has a different request ID"
+        );
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(stream);
+        ensure!(
+            response["ok"] == true,
+            "{}",
+            response["error"]
+                .as_str()
+                .unwrap_or("Market request failed")
+        );
+        Ok(serde_json::from_value(response["result"].clone())?)
     }
 
-    async fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
-        let _slot = self.slots.acquire().await?;
+    // Keep the permit until the entire reply has been checked. A cancelled
+    // read drops its connection so a late reply cannot enter the idle pool.
+    async fn submit(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(SemaphorePermit<'_>, TcpStream)> {
+        let slot = self.slots.acquire().await?;
         let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let mut stream = match idle {
             Some(stream) => stream,
@@ -52,12 +120,7 @@ impl Client {
             "id": 1, "method": method, "params": params, "authentication": authentication,
         }))?;
         write_frame_with_threshold(&mut stream, frame, usize::MAX).await?;
-        let frame = read_frame(&mut stream).await?.context("Market server disconnected")?;
-        let response: Value = serde_json::from_str(&frame)?;
-        ensure!(response["id"] == 1, "Market reply has a different request ID");
-        self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(stream);
-        ensure!(response["ok"] == true, "{}", response["error"].as_str().unwrap_or("Market request failed"));
-        Ok(serde_json::from_value(response["result"].clone())?)
+        Ok((slot, stream))
     }
 }
 
@@ -181,4 +244,91 @@ pub fn authenticate(secret: &[u8], method: &str, params: &Value, presented: &str
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     hmac::verify(&key, &authentication_message(method, params)?, &presented)
         .map_err(|_| anyhow!("market RPC authentication failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    async fn fixture() -> Result<(Client, TcpListener)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Client::new(listener.local_addr()?, Arc::from([0_u8; 32]));
+        Ok((client, listener))
+    }
+
+    #[tokio::test]
+    async fn a_delayed_snapshot_finishes_once_and_the_next_call_uses_its_own_answer() -> Result<()>
+    {
+        let (client, listener) = fixture().await?;
+        let child = async {
+            let (mut peer, _) = listener.accept().await?;
+            for (method, result) in [("GetOrders", 39), ("GetOwnerOrders", 41)] {
+                let frame = read_frame(&mut peer).await?.context("Missing request")?;
+                assert_eq!(serde_json::from_str::<Value>(&frame)?["method"], method);
+                if method == "GetOrders" {
+                    sleep(REQUEST_DEADLINE + Duration::from_millis(100)).await;
+                }
+                let reply = serde_json::to_vec(&json!({"id": 1, "ok": true, "result": result}))?;
+                write_frame_with_threshold(&mut peer, reply, usize::MAX).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let game = async {
+            assert_eq!(client.query::<u32>("GetOrders", Value::Null).await?, 39);
+            assert_eq!(
+                client.query::<u32>("GetOwnerOrders", Value::Null).await?,
+                41
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(SNAPSHOT_DEADLINE, async { tokio::try_join!(child, game) }).await??;
+        assert_eq!(client.slots.available_permits(), CONNECTION_LIMIT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_expired_snapshot_drops_the_stream_and_releases_the_slot() -> Result<()> {
+        let (client, listener) = fixture().await?;
+        let child = async {
+            let (mut peer, _) = listener.accept().await?;
+            assert!(read_frame(&mut peer).await?.is_some());
+            // Never respond. Cancellation must close this exact connection.
+            assert!(read_frame(&mut peer).await?.is_none());
+            Ok::<_, anyhow::Error>(())
+        };
+        let game = async {
+            let err = client
+                .query::<Value>("GetRegionBest", Value::Null)
+                .await
+                .unwrap_err();
+            assert!(err.is::<ReadTimeout>());
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(SNAPSHOT_DEADLINE + Duration::from_secs(2), async {
+            tokio::try_join!(child, game)
+        })
+        .await??;
+        assert_eq!(client.slots.available_permits(), CONNECTION_LIMIT);
+        assert!(client.idle.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_does_not_borrow_the_snapshot_response_budget() -> Result<()> {
+        let (client, _listener) = fixture().await?;
+        let _slots = client.slots.acquire_many(CONNECTION_LIMIT as u32).await?;
+        let read = client.query::<Value>("GetOrders", Value::Null);
+        let health = client.query::<Value>("StartupCheck", Value::Null);
+        let (read, health) = timeout(REQUEST_DEADLINE + Duration::from_secs(2), async {
+            tokio::join!(read, health)
+        })
+        .await?;
+        assert!(read.unwrap_err().is::<ReadTimeout>());
+        assert!(!health.unwrap_err().is::<ReadTimeout>());
+        Ok(())
+    }
 }

@@ -508,11 +508,25 @@ mod tests {
         let target_id = bob.character_id as i64;
         db.call(move |conn| {
             let tx=conn.transaction()?;
-            tx.execute_batch("DROP TRIGGER wallet_history_no_delete; DELETE FROM wallet_history_state;")?;
+            // Reconstruct a pre-v22 wallet in this rollback-only migration test.
+            // At that point characters started empty and only the development
+            // grant had a dated journal. Keep the actual ledger untouched.
+            tx.execute_batch("
+                DROP TRIGGER wallet_history_no_delete;
+                DELETE FROM wallet_history_state;
+                CREATE TEMP VIEW wallets AS
+                    SELECT id, balance - 500000 AS balance, allow_negative FROM main.wallets;
+                CREATE TEMP VIEW wallet_entries AS
+                    SELECT * FROM main.wallet_entries WHERE 0;
+                CREATE TEMP TABLE development_wallet_entries AS
+                    SELECT server_nonce, wallet_id, delta_minor_units,
+                           balance_before - 500000 AS balance_before,
+                           balance_after - 500000 AS balance_after
+                    FROM main.development_wallet_entries;")?;
             initialize_wallet_history(&tx)?;
             let valid:(i64,i64)=tx.prepare_cached("SELECT (SELECT valid FROM wallet_history_state WHERE wallet_id=?1),(SELECT valid FROM wallet_history_state WHERE wallet_id=?2)")?.query_row(params![source_id,target_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
             assert_eq!(valid,(1,1));
-            tx.execute_batch("DELETE FROM wallet_history_state; DROP TRIGGER development_wallet_entries_immutable_UPDATE;")?;
+            tx.execute_batch("DELETE FROM wallet_history_state;")?;
             tx.prepare_cached("UPDATE development_wallet_entries SET balance_before=1,balance_after=balance_after+1 WHERE wallet_id=?1")?.execute([source_id])?;
             initialize_wallet_history(&tx)?;
             let malformed:(i64,i64)=tx.prepare_cached("SELECT (SELECT valid FROM wallet_history_state WHERE wallet_id=?1),(SELECT valid FROM wallet_history_state WHERE wallet_id=?2)")?.query_row(params![source_id,target_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -527,14 +541,14 @@ mod tests {
             occurred_filetime: 200,
         };
         let overdraw = PersonalTransferRequest {
-            amount_minor: 12346,
+            amount_minor: 512_346,
             ..transfer
         };
         assert!(matches!(
             db.personal_isk_transfer(overdraw, "reason".into(), |_| Ok(())),
             Err(Error::InsufficientIsk {
-                balance_minor: 12345,
-                amount_minor: 12346
+                balance_minor: 512_345,
+                amount_minor: 512_346
             })
         ));
         assert!(
@@ -543,11 +557,11 @@ mod tests {
             )))
             .is_err()
         );
-        assert_eq!(db.wallet_balance(alice.character_id)?, 12345);
-        assert_eq!(db.wallet_balance(bob.character_id)?, 0);
+        assert_eq!(db.wallet_balance(alice.character_id)?, 512_345);
+        assert_eq!(db.wallet_balance(bob.character_id)?, 500_000);
         let result =
             db.personal_isk_transfer(transfer, "reason".into(), |posting| Ok(posting.clone()))?;
-        assert_eq!((result.sender_after, result.recipient_after), (10000, 2345));
+        assert_eq!((result.sender_after, result.recipient_after), (510_000, 502_345));
         db.execute_development_command(grant(2, 100), |_| Ok(()))
             .map_err(|_| Error::Invalid("fixture grant failed"))?;
         let query = WalletJournalQuery {
@@ -569,8 +583,13 @@ mod tests {
         };
         let alice_journal = db.wallet_read_snapshot(alice_read, Some(query))?;
         let bob_journal = db.wallet_read_snapshot(bob_read, Some(query))?;
-        assert_eq!(alice_journal.entries.len(), 3);
-        assert_eq!(bob_journal.entries.len(), 1);
+        assert_eq!(alice_journal.entries.len(), 4);
+        assert_eq!(bob_journal.entries.len(), 2);
+        for entry in [&alice_journal.entries[3], &bob_journal.entries[1]] {
+            assert_eq!(entry.entry_type_id, 11);
+            assert_eq!(entry.delta_minor_units, 500_000);
+            assert_eq!(entry.description.as_deref(), Some("Starting funds"));
+        }
         assert_eq!(alice_journal.entries[1].entry_type_id, 10);
         assert_eq!(alice_journal.entries[1].delta_minor_units, -2345);
         assert_eq!(bob_journal.entries[0].delta_minor_units, 2345);
@@ -594,7 +613,7 @@ mod tests {
             ..query
         };
         let second = db.wallet_read_snapshot(alice_read, Some(next))?;
-        assert_eq!(second.entries.len(), 5);
+        assert_eq!(second.entries.len(), 6);
         let ids = first
             .entries
             .iter()
@@ -644,7 +663,7 @@ mod tests {
                 ..query
             }),
         )?;
-        assert_eq!(dated.entries.len(), 4);
+        assert_eq!(dated.entries.len(), 5);
         db.call(move |conn| {
             let tx = conn.transaction()?;
             let pending: i64 =

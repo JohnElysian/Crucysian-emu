@@ -158,7 +158,7 @@ pub(super) fn retire(
     item: u64,
     expiry: u64,
 ) -> Result<()> {
-    let profile = characters::snapshot_in_transaction(tx, account, character)?;
+    let profile = crate::character_termination::training_profile(tx, account, character)?;
     crate::inventory_trash::retire_character_augmentation(
         tx,
         &profile,
@@ -385,6 +385,92 @@ mod tests {
     }
 
     #[test]
+    fn a_suspended_pilot_can_finish_a_level_or_release_training_on_termination() -> Result<()> {
+        use crucysian_domain::clock::{FILETIME_DAY, FILETIME_HOUR};
+        for terminate in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("pending-training.sqlite");
+            let db = fixture(&path)?;
+            db.call(|conn| {
+                let tx = conn.transaction()?;
+                crate::account_profile::initialize_new(&tx, 1)?;
+                tx.commit()?;
+                Ok(())
+            })?;
+            let rules = Arc::clone(skill_manifest().rules());
+            let create = |name: &str, nonce| -> Result<_> {
+                let mut input = command(1, name, nonce);
+                input.appearance_v1 = b"CCA1owned".to_vec();
+                input.portrait_v1 = b"CCP1owned".to_vec();
+                Ok(db.create_character_transaction(input)?.character_id)
+            };
+            let a = create("First Pilot", 1)?;
+            let b = create("Second Pilot", 2)?;
+            db.begin_simulation_clock(1)?;
+            let profile = db.character_state_snapshot(1, a)?;
+            db.initialize_rookie_charges(InitializeRookieCharges {
+                account_id: 1, character_id: a, expected_context_revision: profile.context_revision,
+                expected_data_revision: profile.data_revision, at_sim_time: 1, charges: charges(),
+                passive_effects: vec![PassiveEffectKey { item_id: a, effect_id: 7 }],
+            })?;
+            let evaluator: Arc<dyn DogmaTransitionEvaluator> = Arc::new(Evaluator);
+            db.register_dogma_transition_evaluator(&evaluator)?;
+            let at = |character_id, now_filetime| SkillRequest {
+                account_id: 1, character_id, now_filetime, at_sim_time: now_filetime as i64,
+                expected_context_revision: None,
+            };
+            let start = at(a, 2);
+            let rev = db.current_skill_revision(start, rules.clone())?;
+            let first = db.replace_skill_queue(QueueUpdate {
+                request: start, expected_revision: rev,
+                queue: (2..=4).map(|target_level| QueueEntry { type_id: 3300, target_level }).collect(),
+            }, rules.clone())?;
+            drain(&db, a, 1)?;
+            let deadline = 2 + 8 * FILETIME_HOUR;
+            let end = first.queue_end_filetime.unwrap();
+            assert!(deadline < end);
+            db.prepare_character_termination(1, a, deadline)?;
+            let details = |t| db.character_detail_snapshot(1, a, t, t as i64, rules.clone());
+            let pending = details(deadline)?;
+            assert_eq!(pending.profile.delete_prepare_time, Some(deadline));
+            assert_eq!(pending.skills.skills[0].level, 3);
+            assert!(db.character_state_snapshot(1, a).is_err());
+            if terminate {
+                let now = deadline + 1;
+                assert!(matches!(db.terminate_character(1, a, now, None), Err(Error::Conflict(_))));
+                assert_eq!(db.characters_for_selection(1)?.len(), 2);
+                db.terminate_character(1, a, now, Some((rules.clone(), now as i64)))?;
+                assert_eq!(db.characters_for_selection(1)?.len(), 1);
+            } else {
+                let finished = details(end + 1)?;
+                assert_eq!(finished.skills.skills[0].skill_points, 45_255.0);
+                assert!(finished.skills.training.is_none());
+                assert!(db.character_state_snapshot(1, a).is_err());
+                db.cancel_character_termination(1, a)?;
+                let restored = db.character_state_snapshot(1, a)?;
+                assert!(restored.context_revision > profile.context_revision);
+                assert!(db.pending_dogma_transition(1, a, restored.context_revision)?.is_none());
+                drain(&db, a, restored.context_revision)?;
+            }
+            db.shutdown()?;
+            drop(db);
+            let db = Storage::open(&path, 4)?;
+            db.register_dogma_transition_evaluator(&evaluator)?;
+            let when = if terminate { deadline + 2 } else { end + 2 };
+            let old = db.current_skills_snapshot(at(a, when), rules.clone())?;
+            assert!(old.training.is_none() && !old.skills[0].training);
+            assert!(old.skills[0].skill_points >= pending.skills.skills[0].skill_points);
+            let rev = db.current_skill_revision(at(b, when), rules.clone())?;
+            let next = db.start_skill_training(at(b, when), rev, 3300, rules.clone())?;
+            assert_eq!(next.training.unwrap().started, when);
+            let later = db.skills_snapshot(at(b, when + 30 * FILETIME_DAY), rules.clone())?;
+            assert_eq!(later.skills[0].level, 2);
+            db.shutdown()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_consumed_booster_lasts_until_its_expiry_then_leaves_with_its_receipts() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = fixture(&dir.path().join("boosters.sqlite"))?;
@@ -476,6 +562,7 @@ mod tests {
         assert_eq!(snapshot.boosters[0].item_id, stack);
         assert_eq!(snapshot.boosters[0].side_effects, vec![CERTAIN]);
         assert_eq!(snapshot.boosters[0].expiry_filetime, expiry);
+        assert_eq!(snapshot.skills.next_wake(), Some(expiry));
 
         // OnlyOneBoosterActive: the second one wants the same slot.
         assert!(matches!(
@@ -483,10 +570,19 @@ mod tests {
             Err(Error::BoosterRefused(BoosterRefusal::SlotOccupied { .. }))
         ));
 
+        // Acknowledging an active skill must still leave the earlier booster
+        // expiry scheduled. Settlement then rebases training without pausing it.
+        let resumed = db.start_skill_training(at(180), consumed.revision, 3300, Arc::clone(&rules))?;
+        assert!(resumed.training.as_ref().unwrap().ends > expiry);
+        drain(&db, character, context)?;
+        let current = db.current_skills_snapshot(at(190), Arc::clone(&rules))?;
+        assert_eq!(current.next_wake(), Some(expiry));
+
         // Past its expiry, settlement retires it and the transition carries it out.
         let later = SkillRequest { now_filetime: expiry + 1, at_sim_time: 200, ..start };
         let settled = db.skills_snapshot(later, Arc::clone(&rules))?;
         assert_eq!(settled.booster_expiry, None);
+        assert_eq!(settled.next_wake(), Some(settled.training.as_ref().unwrap().ends));
         let pending = db.pending_dogma_transition(1, character, context)?.expect("expiry transition");
         assert!(pending.item_changes.iter().any(|c| c.item_id == stack && c.previous_flag == Some(FLAG_BOOSTER)));
         let gone = pending.inventory_changes.iter().find(|c| c.item_id == stack).expect("expiry receipt");

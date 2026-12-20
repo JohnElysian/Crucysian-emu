@@ -720,7 +720,7 @@ impl ItemMoves {
                 // An NPC wreck takes nothing; it holds nothing to
                 // take either, which storage answers.
                 Reach::Transient { .. } if slot == 0 => return Ok(Err(rejection_reply(MoveRejection::IntoWreck)?)),
-                Reach::Transient { .. } | Reach::Unopened => {}
+                Reach::Transient { .. } => {}
             }
         }
         let into_cargo = matches!(target, MoveTarget::Item { item_id, flag: None | Some(crucysian_domain::flags::CARGO), .. } if item_id == ship);

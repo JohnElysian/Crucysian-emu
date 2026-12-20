@@ -184,10 +184,48 @@ fn source_portions_conserve_across_rollback_restart_and_bounded_credit_delivery(
         db.reprocessing_progress(Arc::clone(&plan))?.consumed_inputs,
         0
     );
+    // A live inventory reply blocks the first consumption turn. A rejected
+    // turn must leave the same durable cursor and no mutation permit.
+    let check_fence = |db: &Storage, plan: &Arc<PreparedReprocessing>, consumed: u32| {
+        let (_, guard) = db.reserve_character_publication(1, created.character_id)?;
+        let blocked =
+            db.execute_reprocessing_turn::<(), _>(Arc::clone(plan), Arc::clone(&catalog), |_| {
+                panic!("a fenced mutation cannot publish an inventory change")
+            });
+        assert!(matches!(
+            blocked,
+            Err(ReprocessingError::Storage(Error::PublicationBusy))
+        ));
+        drop(guard);
+        let cursor = db.reprocessing_progress(Arc::clone(plan))?;
+        assert_eq!(cursor.consumed_inputs, consumed);
+        assert_eq!(cursor.delivered_stacks, 0);
+        assert!(!cursor.complete);
+        db.call(|conn| {
+            assert!(
+                !conn
+                    .prepare_cached("SELECT 1 FROM reprocessing_write_permits")?
+                    .exists([])?
+            );
+            Ok(())
+        })
+    };
+    check_fence(&db, &plan, 0)?;
     // The final staging turn is state1 with zero consumption: abort must still
     // release every input lock, not strand the character before its first commit.
     let aborted = db.abort_unconsumed_reprocessing(Arc::clone(&plan))?;
     assert_eq!(aborted.consumed_inputs, 0);
+    assert!(
+        db.find_reprocessing(request, Some(ids.clone()), Arc::clone(&catalog))?
+            .is_none()
+    );
+    // Re-presenting a retired fingerprint must never restart its work.
+    db.begin_reprocessing(Arc::clone(&plan), Arc::clone(&catalog))?;
+    assert!(matches!(
+        db.execute_reprocessing_turn(Arc::clone(&plan), Arc::clone(&catalog), |_| Ok(())),
+        Err(ReprocessingError::Storage(Error::Conflict(_)))
+    ));
+    let retired = plan.fingerprint;
     let unlocked = ids[0];
     db.call(move |conn| {
         assert_eq!(
@@ -215,6 +253,7 @@ fn source_portions_conserve_across_rollback_restart_and_bounded_credit_delivery(
         .map(|i| page.actor.quote(i))
         .collect::<crate::Result<Vec<_>>>()?;
     let plan = Arc::new(PreparedReprocessing::new(&page.actor, quotes)?);
+    assert_ne!(plan.fingerprint, retired);
     db.begin_reprocessing(Arc::clone(&plan), Arc::clone(&catalog))?;
     for _ in 0..2 {
         db.execute_reprocessing_turn(Arc::clone(&plan), Arc::clone(&catalog), |_| Ok(()))?;
@@ -224,6 +263,12 @@ fn source_portions_conserve_across_rollback_restart_and_bounded_credit_delivery(
     assert_eq!(first.receipt.consumed_inputs, 32);
     assert_eq!(first.receipt.changes.len(), 32);
     assert_eq!(first.receipt.delivered_stacks, 0);
+    check_fence(&db, &plan, 32)?;
+    // Once a consumption has committed, even an abort request must report
+    // progress. The established restart test below resumes at the next input.
+    let partial = db.abort_unconsumed_reprocessing(Arc::clone(&plan))?;
+    assert_eq!(partial.consumed_inputs, 32);
+    assert!(!partial.complete);
     let locked = ids[0];
     assert!(
         db.call(move |conn| {

@@ -93,6 +93,55 @@ pub(crate) const APOCALYPSE: HullFit = HullFit {
     // Every Tech I crystal from Radio to Multifrequency, and the boosters.
     ammo: &[255, 256, 257, 258, 259, 260, 261, 262, 11289],
 };
+/// Light missiles for frigates, with passive shield buffer and active repair.
+pub(crate) const CARACAL: HullFit = HullFit {
+    command: "/caracal",
+    name: "Caracal",
+    dock_first: "Dock first to build a Caracal in your station hangar.",
+    hull: 621,
+    candidates: &[
+        loaded(1875, 210), loaded(1875, 210), loaded(1875, 210), loaded(1875, 210), loaded(1875, 210),
+        bare(12056), bare(10836), bare(3829), bare(2545), bare(1195),
+        bare(12274), bare(1539),
+    ],
+    ammo: &[210],
+};
+/// Navy mission kits use the target build's hardpoints and 350 calibration.
+/// Estamel's resist fields cover all four damage types. Stacking the second
+/// gives the Caldari hulls extra protection while closing on distant gates.
+/// Draclira's diagnostics and the capacitor circuits support the active tank.
+pub(crate) const CARACAL_NAVY: HullFit = HullFit {
+    command: "/caracal navy",
+    name: "Caracal Navy Issue",
+    dock_first: "Dock first to build a Caracal Navy Issue in your station hangar.",
+    hull: 17634,
+    candidates: &[
+        // Six Navy rapid light launchers with Caldari Navy Scourge.
+        loaded(16061, 27361), loaded(16061, 27361), loaded(16061, 27361),
+        loaded(16061, 27361), loaded(16061, 27361), loaded(16061, 27361),
+        // Gistum A-Type 10MN and medium booster, Estamel's fields, Chelm's cap recharger.
+        bare(18672), bare(19185), bare(14767), bare(14767), bare(16605),
+        bare(14690), bare(14690), bare(14690), bare(15110),
+        bare(31378), bare(31372), bare(31372),
+    ],
+    ammo: &[27361],
+};
+pub(crate) const RAVEN_NAVY: HullFit = HullFit {
+    command: "/raven navy",
+    name: "Raven Navy Issue",
+    dock_first: "Dock first to build a Raven Navy Issue in your station hangar.",
+    hull: 17636,
+    candidates: &[
+        // Seven of Estamel's cruise launchers with Caldari Navy Scourge.
+        loaded(14678, 27395), loaded(14678, 27395), loaded(14678, 27395), loaded(14678, 27395),
+        loaded(14678, 27395), loaded(14678, 27395), loaded(14678, 27395),
+        // Gist X-Type 100MN and XL booster, Estamel's fields, Chelm's cap rechargers.
+        bare(18676), bare(19198), bare(14767), bare(14767), bare(16605), bare(16605),
+        bare(14690), bare(14690), bare(14690), bare(15110), bare(15110),
+        bare(26374), bare(25948), bare(25948),
+    ],
+    ammo: &[27395],
+};
 /// A Rifter and the target publication's decorative launcher and charge.
 pub(crate) const SNOWBALLS: HullFit = HullFit {
     command: "/snowballs",

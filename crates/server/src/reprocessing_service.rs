@@ -604,14 +604,17 @@ fn recoverable(error: anyhow::Error) -> Result<ServiceReply> {
     if let Some(rejected) = error.downcast_ref::<Rejected>() {
         return Ok(ServiceReply::public_error(rejected.0));
     }
-    let storage = match error.downcast_ref::<ReprocessingError>() {
-        Some(ReprocessingError::PublicationFull | ReprocessingError::PublicationUnavailable) => {
+    // The processing and recovery paths report committed consumption as a
+    // partial result first. For a rolled-back turn dispatch needs the concrete
+    // storage error to recognize its bounded publication contention retry.
+    let error = match error.downcast::<ReprocessingError>() {
+        Ok(ReprocessingError::PublicationFull | ReprocessingError::PublicationUnavailable) => {
             return Ok(ServiceReply::public_error(PublicError::Busy));
         }
-        Some(ReprocessingError::Storage(error)) => Some(error),
-        None => error.downcast_ref::<crucysian_storage::Error>(),
+        Ok(ReprocessingError::Storage(cause)) => anyhow::Error::new(cause),
+        Err(error) => error,
     };
-    let public = match storage {
+    let public = match error.downcast_ref::<crucysian_storage::Error>() {
         Some(crucysian_storage::Error::Invalid(_)) => Some(PublicError::BadRequest),
         Some(crucysian_storage::Error::NotFound) => Some(PublicError::PermissionDenied),
         Some(crucysian_storage::Error::Conflict(_)) => Some(PublicError::Busy),
@@ -928,4 +931,46 @@ fn bind_reply(
     let mut bound = ServiceReply::bound(Arc::new(graph), batch)?;
     bound._hold = reply._hold.take();
     Ok(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service_registry::ReplyBody;
+    use crucysian_storage::Error;
+
+    #[test]
+    fn reprocessing_contention_reaches_dispatch_without_losing_partial_progress() -> Result<()> {
+        // Dispatch checks the concrete storage error, even for a nested turn.
+        for busy in [Error::PublicationBusy, Error::PendingDogmaTransition] {
+            let kind = std::mem::discriminant(&busy);
+            let error = recoverable(ReprocessingError::Storage(busy).into())
+                .err()
+                .expect("a rolled back turn remains eligible for contention handling");
+            assert_eq!(
+                error.downcast_ref::<Error>().map(std::mem::discriminant),
+                Some(kind)
+            );
+        }
+        let partial = Interrupted {
+            consumed: 32,
+            total: 34,
+            delivered_stacks: 0,
+        };
+        let reply = recoverable(partial.into())?;
+        let expected = UserError::new(
+            UserErrorCode::ReprocessingPartial,
+            UserErrorArgs::ReprocessingPartial {
+                consumed: 32,
+                total: 34,
+                delivered_stacks: 0,
+            },
+        )?;
+        assert!(matches!(reply.body, ReplyBody::UserError(actual) if actual == expected));
+        assert!(matches!(
+            recoverable(ReprocessingError::PublicationFull.into())?.body,
+            ReplyBody::PublicError(PublicError::Busy)
+        ));
+        Ok(())
+    }
 }

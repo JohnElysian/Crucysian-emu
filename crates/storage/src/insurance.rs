@@ -278,7 +278,8 @@ fn close_contract(
     Ok(())
 }
 
-fn expire_ship(tx: &Transaction<'_>, ship_id: u64, now: u64) -> Result<Option<InsuranceContract>> {
+/// Settle a due expiry in the caller's transaction before testing coverage.
+pub(crate) fn expire_ship(tx: &Transaction<'_>, ship_id: u64, now: u64) -> Result<Option<InsuranceContract>> {
     let contract = read_active(tx, ship_id)?;
     if let Some(c) = &contract
         && c.expired(now)
@@ -617,7 +618,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(db.wallet_balance(created.character_id)?, 12_345);
+        assert_eq!(db.wallet_balance(created.character_id)?, 512_345);
         assert!(
             db.insurance_contract_for_ship(request, created.ship_item_id)?
                 .contract
@@ -632,7 +633,7 @@ mod tests {
             |_| Ok(()),
         )?;
         assert_eq!(bought.purchase.premium_minor, 500);
-        assert_eq!(bought.purchase.balance_minor, 11_845);
+        assert_eq!(bought.purchase.balance_minor, 511_845);
         assert_eq!(bought.purchase.contract.fraction_tenths, 5);
         assert!(matches!(
             db.purchase_personal_insurance(
@@ -694,7 +695,7 @@ mod tests {
                 .contract_id,
             bought.purchase.contract.contract_id
         );
-        assert_eq!(db.wallet_balance(created.character_id)?, 11_845);
+        assert_eq!(db.wallet_balance(created.character_id)?, 511_845);
         let replacement = db.purchase_personal_insurance(
             request,
             created.ship_item_id,
@@ -708,7 +709,7 @@ mod tests {
             bought.purchase.contract.contract_id
         );
         assert_eq!(replacement.purchase.contract.fraction_tenths, 6);
-        assert_eq!(replacement.purchase.balance_minor, 10_845);
+        assert_eq!(replacement.purchase.balance_minor, 510_845);
         assert!(
             db.cancel_personal_insurance::<(), _>(request, created.ship_item_id, |_| Err(
                 Error::Conflict("reservation refused")
@@ -724,7 +725,7 @@ mod tests {
             .cancel_personal_insurance(request, created.ship_item_id, |_| Ok(()))?
             .0;
         assert!(cancelled.contract.is_none());
-        assert_eq!(db.wallet_balance(created.character_id)?, 10_845);
+        assert_eq!(db.wallet_balance(created.character_id)?, 510_845);
         let next = db.purchase_personal_insurance(
             request,
             created.ship_item_id,

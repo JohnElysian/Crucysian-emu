@@ -27,7 +27,7 @@ const BASE_PRICE_PER_ISK: f64 = 10_000.0;
 const HANGAR_FLAG: i64 = 4;
 /// Target const.stationServiceLoyaltyPointStore.
 const LP_STORE_SERVICE: i64 = 16_777_216;
-const MAX_LOYALTY_POINTS: i64 = (1 << 53) - 1;
+pub(crate) const MAX_LOYALTY_POINTS: i64 = (1 << 53) - 1;
 
 pub const MAX_REPAIR_ITEMS: usize = 1024;
 
@@ -713,7 +713,7 @@ mod tests {
         let prepare = |_: i64| -> Result<()> { Ok(()) };
         // A stale quote and a pilot who cannot pay change nothing.
         assert!(matches!(db.repair_ships(request, vec![line(90.0, 0.0)], 0, prepare), Err(Error::Conflict(_))));
-        assert!(matches!(db.repair_ships(request, vec![line(100.0, 10.0)], 1_500, prepare), Err(Error::InsufficientIsk { .. })));
+        assert!(matches!(db.repair_ships(request, vec![line(100.0, 4_000.0)], 600_000, prepare), Err(Error::InsufficientIsk { .. })));
         // Nothing paid for a priced repair: nothing happens.
         let none = db.repair_ships(request, vec![line(100.0, 10.0)], 0, prepare)?;
         assert!(none.repaired.is_empty() && none.reservation.is_none());

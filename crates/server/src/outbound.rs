@@ -85,6 +85,25 @@ pub struct SelectedEvent {
     pub name: &'static str,
     pub arguments: Arc<Graph>,
 }
+impl SelectedEvent {
+    /// Personal cash and order changes are independent of the owner's current
+    /// ship and location. Corporation accounts and inventory changes still
+    /// require their original context.
+    fn follows_character(&self, character: u64) -> bool {
+        use crucysian_protocol::Value;
+        let g = &self.arguments;
+        let Some(Value::Tuple(fields)) = g.nodes.get(g.root) else { return false };
+        let &[a, b, c] = fields.as_slice() else { return false };
+        match self.name {
+            "OnAccountChange" =>
+                matches!(g.nodes.get(a), Some(Value::Bytes(key)) if key == b"cash")
+                    && matches!(g.nodes.get(b), Some(Value::Int(id)) if u64::try_from(*id) == Ok(character))
+                    && matches!(g.nodes.get(c), Some(Value::Float(amount)) if amount.is_finite()),
+            "OnOwnOrderChanged" => matches!(g.nodes.get(c), Some(Value::Bool(false))),
+            _ => false,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedReserveError {
     Full,
@@ -136,6 +155,9 @@ impl Drop for CapacityToken {
         let slot_bytes = self.slot.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
         let global_messages = self.global.messages.fetch_sub(1, Ordering::AcqRel);
         let slot_messages = self.slot.messages.fetch_sub(1, Ordering::AcqRel);
+        if slot_messages == 1 {
+            self.slot.changed.notify_waiters();
+        }
         debug_assert!(
             global_bytes >= self.bytes
                 && slot_bytes >= self.bytes
@@ -153,6 +175,11 @@ struct AuthenticationMarker {
 struct SlotStatus {
     live: AtomicBool,
     reason: AtomicU8,
+    /// The single skills pump may have a transaction or its ACK in progress.
+    reading_skills: AtomicBool,
+    // Record the failure site for the host log only. Never log a message
+    // payload, a session identity or a developer's filesystem path.
+    failure_site: std::sync::OnceLock<&'static std::panic::Location<'static>>,
     receiver_taken: AtomicBool,
     notify: Notify,
     closed: Notify,
@@ -166,16 +193,27 @@ struct SlotStatus {
     combat_wake: Notify,
     /// The station and channel feeds this session is a member of.
     feeds: Mutex<Vec<Arc<Feed>>>,
+    /// An unsubscribe can end an idle run without appending another event.
+    recheck_feeds: AtomicBool,
     /// Something was placed in this session's queue since its writer last found
     /// it empty (lets the writer send feed events without the hub mutex).
     queued: AtomicBool,
     /// The order a sealed transition took effect at; feed events after it wait.
-    sealed_at: AtomicU64,
+    sealed_at: Mutex<u64>,
     /// A transition is waiting for this session's in-flight messages.
     transition_pending: AtomicBool,
 }
 impl SlotStatus {
+    // Only hold this inner lock for the order read or assignment. Never
+    // acquire a feed log or the hub while holding it.
+    fn feed_cutoff(&self) -> MutexGuard<'_, u64> {
+        self.sealed_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    #[track_caller]
     fn close(&self, reason: CloseReason) {
+        if matches!(reason, CloseReason::AuthorityFailed) {
+            let _ = self.failure_site.set(std::panic::Location::caller());
+        }
         let _ = self
             .reason
             .compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire);
@@ -185,6 +223,7 @@ impl SlotStatus {
         }
         self.notify.notify_one();
         self.closed.notify_waiters();
+        self.usage.changed.notify_waiters();
     }
     fn close_reason(&self) -> Option<&'static str> {
         match self.reason.load(Ordering::Acquire) {
@@ -222,6 +261,9 @@ impl SlotStatus {
         };
         OutboundClosed {
             reason: self.close_reason().unwrap_or("outbound session closed"),
+            failure_site: (self.reason.load(Ordering::Acquire) == CloseReason::AuthorityFailed as u8)
+                .then(|| self.failure_site.get().copied())
+                .flatten(),
             cause,
             logged_on_users: hub.map_or(0, |hub| hub.allocated_slots.load(Ordering::Acquire)),
             notice,
@@ -305,6 +347,9 @@ enum PreparedDelivery {
 }
 struct QueueEntry {
     prepared: PreparedDelivery,
+    /// Only deferred chat on an unchanged channel may follow the exact
+    /// selection barrier that was already sealed when we admitted it.
+    admitted_seal: Option<std::num::NonZeroU64>,
     /// Its place in the hub's one order, set when it is placed in the queue.
     order: u64,
     reservation: u64,
@@ -517,11 +562,13 @@ impl OutboundHub {
             .submit(move || client_calls::request(identity, args, &table, limits))?
             .await??;
         let reservation = self.queue_client_call(&ticket, bytes, true)?;
+        let sessions = ReservationTargets::One(ticket.target.session_id);
         Ok((
             ticket,
             Box::new(Reservation {
                 hub: self.own.clone(),
                 id: reservation,
+                sessions,
                 done: false,
                 _sender_fence: None,
             }),
@@ -720,6 +767,7 @@ impl OutboundHub {
         slot.status.usage.messages.fetch_add(1, Ordering::AcqRel);
         slot.status.queued.store(true, Ordering::Release);
         slot.queue.push_back(QueueEntry {
+            admitted_seal: None,
             prepared: PreparedDelivery::ClientCall {
                 call_id: ticket.identity.call_id,
                 bytes: Arc::from(bytes),
@@ -835,7 +883,7 @@ impl OutboundHub {
     /// session of an account. `builder` is bounded, pure graph construction:
     /// it must never perform I/O, SQL, or call back into the hub.
     /// The live selections of these characters. Offline ones are simply absent.
-    fn online(&self, characters: &[u64]) -> Vec<(OutboundIdentity, SelectedIdentity, Arc<SlotStatus>)> {
+    fn online<T>(&self, characters: &[u64], capture: impl Fn(&Slot, &Binding) -> T) -> Vec<T> {
         let wanted = characters.iter().copied().collect::<std::collections::BTreeSet<_>>();
         let state = self.lock();
         let state = &*state;
@@ -852,14 +900,7 @@ impl OutboundHub {
                 else {
                     continue;
                 };
-                found.push((
-                    slot.identity,
-                    SelectedIdentity {
-                        character_id: binding.character_id,
-                        context_revision: binding.context_revision,
-                    },
-                    Arc::clone(&slot.status),
-                ));
+                found.push(capture(slot, binding));
             }
         }
         found
@@ -868,7 +909,7 @@ impl OutboundHub {
     /// keep a client's caches true, so a client too far behind to take one is closed
     /// rather than left showing old state, as chat does with a slow recipient.
     pub(crate) fn is_online(&self, character: u64) -> bool {
-        !self.online(&[character]).is_empty()
+        !self.online(&[character], |_, _| ()).is_empty()
     }
     pub(crate) fn notify_online(&self, characters: &[u64], event: &Arc<SelectedEvent>) {
         self.notify_online_tracked(characters, event, &mut |_| {});
@@ -880,7 +921,16 @@ impl OutboundHub {
         event: &Arc<SelectedEvent>,
         admitted: &mut dyn FnMut(u64),
     ) {
-        let online = self.online(characters);
+        // A replacement can select the same character and revision during
+        // encoding. Keep the lease we observed with the original identity.
+        let online = self.online(characters, |slot, binding| (
+            slot.identity,
+            SelectedIdentity {
+                character_id: binding.character_id,
+                context_revision: binding.context_revision,
+            },
+            binding.lease.clone(),
+        ));
         if online.is_empty() {
             return;
         }
@@ -894,7 +944,19 @@ impl OutboundHub {
                 return;
             }
         };
-        for (identity, selected, _) in online {
+        for (identity, selected, lease) in online {
+            if event.follows_character(selected.character_id) {
+                let recipient = ChatRecipient {
+                    session_id: identity.session_id,
+                    client_id: identity.client_id,
+                    character_id: selected.character_id,
+                    lease,
+                };
+                if self.deliver_personal(recipient, event, &prepared) {
+                    admitted(selected.character_id);
+                }
+                continue;
+            }
             match self.try_selected(
                 identity,
                 selected.character_id,
@@ -915,6 +977,32 @@ impl OutboundHub {
             }
         }
     }
+    fn deliver_personal(
+        &self,
+        recipient: ChatRecipient,
+        event: &Arc<SelectedEvent>,
+        prepared: &PreparedEvent,
+    ) -> bool {
+        let item = SelectedDeliveryItem {
+            recipient,
+            event: Arc::clone(event),
+            channel: None,
+            prepared: Some(prepared.clone()),
+        };
+        // Same bounded, ordered hold as reserve_after. Admission revalidates
+        // the exact lease and takes its current revision under the hub lock.
+        match self.reserve_notifications(&[item], None, true, false) {
+            Ok(publication) => {
+                publication.commit();
+                true
+            }
+            Err(error) => {
+                // request_close verifies the lease even on a stale target.
+                self.request_close(&error.slow);
+                false
+            }
+        }
+    }
     /// Hand a committed change of session attributes to that character's own session,
     /// which applies it in order with its own traffic. Offline characters read it fresh.
     pub(crate) fn change_context(
@@ -922,7 +1010,7 @@ impl OutboundHub {
         character: u64,
         changes: &[crate::character_session_notification::AttributeChange],
     ) {
-        for (_, _, status) in self.online(&[character]) {
+        for status in self.online(&[character], |slot, _| Arc::clone(&slot.status)) {
             if let Ok(mut waiting) = status.context_changes.lock() {
                 waiting.extend_from_slice(changes);
             }
@@ -1180,6 +1268,8 @@ impl OutboundHub {
             None
         };
         let mut delayed = Vec::new();
+        let sessions = (!deferred).then(||
+            ReservationTargets::from_ids(prepared.iter().map(|entry| entry.0)));
         for (session_id, selected, recipient, event) in prepared {
             let slot = state
                 .slots
@@ -1192,6 +1282,7 @@ impl OutboundHub {
             slot.status.usage.messages.fetch_add(1, Ordering::AcqRel);
             let entry = QueueEntry {
                 prepared: PreparedDelivery::Broadcast(event.value),
+                admitted_seal: None,
                 order: 0,
                 reservation,
                 ready: deferred,
@@ -1220,6 +1311,7 @@ impl OutboundHub {
         Ok(Box::new(Reservation {
             hub: self.own.clone(),
             id: reservation,
+            sessions: sessions.expect("visible batch has targets"),
             done: false,
             _sender_fence: sender_fence,
         }))
@@ -1279,10 +1371,15 @@ impl OutboundHub {
         slot.relocation_affected = affected.map(|channels| (id, channels, false));
         // Feed events from now on wait for the session change; earlier ones are
         // still sent first.
-        slot.status.sealed_at.store(self.next_order(), Ordering::Release);
         slot.status.transition_pending.store(true, Ordering::Release);
+        // Allocate and publish the cutoff atomically with respect to the
+        // writer. A read of an old cutoff must not include a newer append.
+        let mut cutoff = slot.status.feed_cutoff();
+        *cutoff = self.next_order();
+        drop(cutoff);
         Ok(SelectedTransition {
             hub: self.own.clone(),
+            drain: Arc::clone(&slot.status.usage),
             identity,
             old,
             id,
@@ -1315,6 +1412,7 @@ impl OutboundHub {
             }
         }
     }
+    #[track_caller]
     pub fn close_selected_at(&self, identity: OutboundIdentity, selected: SelectedIdentity) {
         let mut state = self.lock();
         if let Some(slot) = state.slots.get_mut(&identity.session_id)
@@ -1400,6 +1498,36 @@ impl OutboundHub {
             changed.await;
         }
     }
+    /// Pin the exact revision for a skills transaction. Merely checking
+    /// live_selected is insufficient: SQL commits the move before the writer
+    /// publishes it. No lock crosses a database operation or socket write.
+    pub(crate) fn pin_skill_context(
+        &self,
+        identity: OutboundIdentity,
+        selected: SelectedIdentity,
+    ) -> std::result::Result<SkillContext, SelectedReserveError> {
+        let state = self.lock();
+        if !self.is_healthy() {
+            return Err(SelectedReserveError::Unavailable);
+        }
+        let slot = state.slots.get(&identity.session_id)
+            .filter(|slot| slot.identity == identity && slot_live(slot))
+            .ok_or(SelectedReserveError::Stale)?;
+        if !slot.binding.as_ref().is_some_and(|binding| {
+            binding.character_id == selected.character_id
+                && binding.context_revision == selected.context_revision
+                && selection_live(&binding.lease)
+        }) {
+            return Err(SelectedReserveError::Stale);
+        }
+        if slot.transition.is_some() || slot.status.reading_skills.swap(true, Ordering::AcqRel) {
+            return Err(SelectedReserveError::Transition);
+        }
+        Ok(SkillContext {
+            status: Arc::clone(&slot.status),
+            usage: Arc::clone(&self.usage),
+        })
+    }
     pub fn live_selected(&self, identity: OutboundIdentity) -> Option<SelectedIdentity> {
         let state = self.lock();
         if !self.is_healthy() {
@@ -1416,6 +1544,7 @@ impl OutboundHub {
         })
     }
     /// Nonblocking failure handoff to the one connection writer.
+    #[track_caller]
     pub fn close_selected(&self, identity: OutboundIdentity, character_id: u64) {
         let mut state = self.lock();
         if let Some(slot) = state.slots.get_mut(&identity.session_id)
@@ -1539,6 +1668,8 @@ impl OutboundHub {
         let status = Arc::new(SlotStatus {
             live: AtomicBool::new(true),
             reason: AtomicU8::new(0),
+            reading_skills: AtomicBool::new(false),
+            failure_site: std::sync::OnceLock::new(),
             receiver_taken: AtomicBool::new(false),
             notify: Notify::new(),
             closed: Notify::new(),
@@ -1549,8 +1680,9 @@ impl OutboundHub {
             combat_loss: Mutex::new(None),
             combat_wake: Notify::new(),
             feeds: Mutex::new(Vec::new()),
+            recheck_feeds: AtomicBool::new(false),
             queued: AtomicBool::new(false),
-            sealed_at: AtomicU64::new(u64::MAX),
+            sealed_at: Mutex::new(u64::MAX),
             transition_pending: AtomicBool::new(false),
         });
         state.slots.insert(
@@ -1628,9 +1760,12 @@ impl OutboundHub {
             close_slot(slot, CloseReason::AuthorityFailed);
         }
     }
-    fn finish(&self, reservation: u64, commit: bool) {
+    fn finish(&self, reservation: u64, sessions: &ReservationTargets, commit: bool) {
         let mut state = self.lock();
-        for slot in state.slots.values_mut() {
+        // A broadcast may commit one reservation per recipient. Scanning
+        // every session for each message made that quadratic under this lock.
+        for session in sessions.ids() {
+            let Some(slot) = state.slots.get_mut(session) else { continue };
             let mut touched = false;
             let mut index = 0;
             while index < slot.queue.len() {
@@ -1879,7 +2014,7 @@ impl OutboundHub {
         &self,
         batch: &[SelectedDeliveryItem],
         mut receipt: Option<WriteReceipt>,
-        chat: bool,
+        hold_while_sealed: bool,
         deferred: bool,
     ) -> std::result::Result<Box<dyn ChatPublication>, ChatBackpressure> {
         if batch.len() > self.limits.broadcast_recipients || (deferred && receipt.is_some()) {
@@ -1903,7 +2038,7 @@ impl OutboundHub {
             let mut slow = Vec::new();
             let mut transitioning = Vec::new();
             for item in batch {
-                if chat
+                if hold_while_sealed
                     && state
                         .slots
                         .get(&item.recipient.session_id)
@@ -1919,7 +2054,7 @@ impl OutboundHub {
                     add_slow(&mut transitioning, &item.recipient);
                     continue;
                 }
-                if !chat
+                if !hold_while_sealed
                     && state
                         .slots
                         .get(&item.recipient.session_id)
@@ -1932,7 +2067,7 @@ impl OutboundHub {
                 }
                 let Some(slot) = state.slots.get(&item.recipient.session_id).filter(|slot| {
                     recipient_live(slot, &item.recipient)
-                        && (chat || !slot.transition.is_some_and(|(_, sealed)| sealed))
+                        && (hold_while_sealed || !slot.transition.is_some_and(|(_, sealed)| sealed))
                 }) else {
                     add_slow(&mut slow, &item.recipient);
                     continue;
@@ -2010,7 +2145,7 @@ impl OutboundHub {
         let mut slow = Vec::new();
         let mut transitioning = Vec::new();
         for item in batch {
-            if chat
+            if hold_while_sealed
                 && state
                     .slots
                     .get(&item.recipient.session_id)
@@ -2026,7 +2161,7 @@ impl OutboundHub {
                 add_slow(&mut transitioning, &item.recipient);
                 continue;
             }
-            if !chat
+            if !hold_while_sealed
                 && state
                     .slots
                     .get(&item.recipient.session_id)
@@ -2130,6 +2265,15 @@ impl OutboundHub {
             };
             let entry = QueueEntry {
                 capacity,
+                // We checked the channel against relocation_affected under
+                // this same lock. The reservation's charge prevents a second
+                // barrier from sealing until this event is consumed.
+                admitted_seal: match slot.transition {
+                    Some((id, true)) if deferred && hold_while_sealed && item.channel.is_some() => {
+                        std::num::NonZeroU64::new(id)
+                    }
+                    _ => None,
+                },
                 order: 0,
                 reservation,
                 ready: deferred,
@@ -2148,7 +2292,7 @@ impl OutboundHub {
             };
             if deferred {
                 delayed.push(entry);
-            } else if chat && slot.transition.is_some_and(|(_, sealed)| sealed) {
+            } else if hold_while_sealed && slot.transition.is_some_and(|(_, sealed)| sealed) {
                 slot.held_chat.push_back(entry);
             } else {
                 place(slot, entry, self);
@@ -2164,9 +2308,27 @@ impl OutboundHub {
         Ok(Box::new(Reservation {
             hub: self.own.clone(),
             id: reservation,
+            sessions: ReservationTargets::from_ids(totals.keys().copied()),
             done: false,
             _sender_fence: None,
         }))
+    }
+}
+
+/// A single reader independent of the message quota, so a batch can still
+/// use the entire mailbox. Drop may run inside a write receipt or teardown.
+pub(crate) struct SkillContext {
+    status: Arc<SlotStatus>,
+    usage: Arc<AtomicUsage>,
+}
+impl Drop for SkillContext {
+    fn drop(&mut self) {
+        self.status.reading_skills.store(false, Ordering::Release);
+        self.status.usage.changed.notify_waiters();
+        // Wake transitions even if the last callback already left the queue.
+        // The revision also covers a release just before the waiter registers.
+        self.usage.revision.fetch_add(1, Ordering::Release);
+        self.usage.changed.notify_waiters();
     }
 }
 
@@ -2174,12 +2336,31 @@ impl OutboundHub {
 /// without delivery and charged to the same global and selected capacity.
 pub(crate) struct SelectedTransition {
     hub: Weak<OutboundHub>,
+    drain: Arc<AtomicUsage>,
     identity: OutboundIdentity,
     old: SelectedIdentity,
     id: u64,
     finished: bool,
 }
 impl SelectedTransition {
+    /// A context change depends only on this session's queue, receipts,
+    /// skill reader and feeds. Other sessions freeing global capacity
+    /// cannot drain it. Arm before rechecking, so even a final receipt
+    /// arriving between the check and the first await cannot be missed.
+    pub(crate) async fn seal_by(&self, deadline: tokio::time::Instant) -> Result<bool> {
+        loop {
+            let cleared = self.drain.changed.notified();
+            tokio::pin!(cleared);
+            cleared.as_mut().enable();
+            if self.try_seal()? {
+                return Ok(true);
+            }
+            if tokio::time::timeout_at(deadline, cleared).await.is_err() {
+                return Ok(false);
+            }
+        }
+    }
+
     pub(crate) fn verify_relocation(
         &self,
         recipient: &ChatRecipient,
@@ -2259,17 +2440,28 @@ impl SelectedTransition {
                 && slot.transition.is_some_and(|(id, _)| id == self.id),
             "selected transition ended"
         );
-        if !slot.transition.is_some_and(|(_, sealed)| sealed) {
-            if !slot.queue.is_empty() || slot.status.usage.messages.load(Ordering::Acquire) != 0 {
-                return Ok(false);
-            }
-            slot.transition = Some((self.id, true));
+        if slot.transition == Some((self.id, true)) {
+            return Ok(true);
         }
-        let sealed_at = slot.status.sealed_at.load(Ordering::Acquire);
+        if !slot.queue.is_empty()
+            || slot.status.usage.messages.load(Ordering::Acquire) != 0
+            || slot.status.reading_skills.load(Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        let sealed_at = *slot.status.feed_cutoff();
         let session = self.identity.session_id;
-        let feeds = slot.status.feeds.lock().map(|f| f.clone()).unwrap_or_default();
-        Ok(slot.status.usage.messages.load(Ordering::Acquire) == 0
-            && feeds.iter().all(|feed| feed.sent_before(session, sealed_at)))
+        let feeds = slot.status.feeds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A feed advances its cursor only after charging the in-flight write.
+        // Read usage *after* the cursors. Publishing the seal any sooner lets
+        // held chat charge the very drain it must wait behind.
+        if !feeds.iter().all(|feed| feed.sent_before(session, sealed_at))
+            || slot.status.usage.messages.load(Ordering::Acquire) != 0
+        {
+            return Ok(false);
+        }
+        slot.transition = Some((self.id, true));
+        Ok(true)
     }
     /// Charge and prepare events before SQL commit, held behind this exact
     /// sealed transition. Commit the reservation after durability; frames become
@@ -2343,7 +2535,7 @@ impl SelectedTransition {
             place_held(slot, &hub);
             slot.transition = None;
             slot.relocation_affected = None;
-            slot.status.sealed_at.store(u64::MAX, Ordering::Release);
+            *slot.status.feed_cutoff() = u64::MAX;
             slot.status.transition_pending.store(false, Ordering::Release);
             slot.status.notify.notify_one();
         }
@@ -2377,8 +2569,8 @@ impl Drop for SelectedTransition {
                     }
                     slot.transition = None;
                     slot.relocation_affected = None;
-                    slot.status.sealed_at.store(u64::MAX, Ordering::Release);
-            slot.status.transition_pending.store(false, Ordering::Release);
+                    *slot.status.feed_cutoff() = u64::MAX;
+                    slot.status.transition_pending.store(false, Ordering::Release);
                     slot.status.notify.notify_one();
                 }
             }
@@ -2472,8 +2664,8 @@ impl ChatDelivery for OutboundHub {
                 place_held(slot, self);
                 slot.transition = None;
                 slot.relocation_affected = None;
-                slot.status.sealed_at.store(u64::MAX, Ordering::Release);
-            slot.status.transition_pending.store(false, Ordering::Release);
+                *slot.status.feed_cutoff() = u64::MAX;
+                slot.status.transition_pending.store(false, Ordering::Release);
                 slot.status.notify.notify_one();
             }
         }
@@ -2512,9 +2704,29 @@ impl ChatDelivery for OutboundHub {
         )
     }
 }
+enum ReservationTargets {
+    One(u64),
+    Many(Box<[u64]>),
+}
+impl ReservationTargets {
+    fn from_ids(mut ids: impl ExactSizeIterator<Item = u64>) -> Self {
+        if ids.len() == 1 {
+            Self::One(ids.next().expect("one recipient"))
+        } else {
+            Self::Many(ids.collect())
+        }
+    }
+    fn ids(&self) -> &[u64] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        }
+    }
+}
 struct Reservation {
     hub: Weak<OutboundHub>,
     id: u64,
+    sessions: ReservationTargets,
     done: bool,
     _sender_fence: Option<CapacityToken>,
 }
@@ -2532,21 +2744,30 @@ impl ChatPublication for DeferredReservation {
             return;
         };
         let mut state = hub.lock();
-        for entry in self.entries.drain(..) {
+        for mut entry in self.entries.drain(..) {
             let Some(slot) = state.slots.get_mut(&entry.recipient.session_id) else {
                 continue;
             };
             if !recipient_live(slot, &entry.recipient) {
                 continue;
             }
-            if !slot
-                .binding
-                .as_ref()
-                .is_some_and(|binding| binding.context_revision == entry.context_revision)
-                || slot.transition.is_some_and(|(_, sealed)| sealed)
-            {
-                // Charged deferred capacity should prevent a live recipient's
-                // generation from sealing; never silently lose a live event.
+            let current = slot.binding.as_ref().expect("live recipient").context_revision;
+            if let Some(seal) = entry.admitted_seal.take() {
+                // A peer's Local join/leave can commit while this pilot is
+                // docking or switching ships. As with ordinary held chat,
+                // publish only after that pilot's own session change.
+                if slot.transition == Some((seal.get(), true)) && current == entry.context_revision {
+                    slot.held_chat.push_back(entry);
+                    continue;
+                }
+                // If that barrier finished first, its commit advanced the
+                // same live lease by one. Rollback leaves the revision alone.
+                if entry.context_revision.checked_add(1) == Some(current) {
+                    entry.context_revision = current;
+                }
+            }
+            if current != entry.context_revision || slot.transition.is_some_and(|(_, sealed)| sealed) {
+                // Exact station and gameplay frames cannot cross generations.
                 close_slot(slot, CloseReason::AuthorityFailed);
                 continue;
             }
@@ -2566,7 +2787,7 @@ impl ChatPublication for SelectionFence {
 impl ChatPublication for Reservation {
     fn commit(mut self: Box<Self>) {
         if let Some(hub) = self.hub.upgrade() {
-            hub.finish(self.id, true);
+            hub.finish(self.id, &self.sessions, true);
         }
         self.done = true;
     }
@@ -2576,7 +2797,7 @@ impl Drop for Reservation {
         if !self.done
             && let Some(hub) = self.hub.upgrade()
         {
-            hub.finish(self.id, false);
+            hub.finish(self.id, &self.sessions, false);
         }
     }
 }
@@ -2821,7 +3042,7 @@ impl OutboundReceiver {
         let mut runs = self.runs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Feeds first, then the queue: a queued message placed after these looks
         // is ordered after every feed event they saw.
-        let sealed_at = self.status.sealed_at.load(Ordering::Acquire);
+        let recheck = self.status.recheck_feeds.swap(false, Ordering::AcqRel);
         {
             let feeds = match self.status.feeds.lock() {
                 Ok(feeds) => feeds,
@@ -2840,18 +3061,13 @@ impl OutboundReceiver {
         }
         let mut gone = Vec::new();
         for run in runs.iter_mut() {
-            if run.gone || !run.events.is_empty() || run.idle_at == run.feed.end() {
+            if run.gone || !run.events.is_empty() || (!recheck && run.idle_at == run.feed.end()) {
                 continue;
             }
             run.idle_at = u64::MAX;
-            match run.feed.take_run(session, sealed_at, &self.status, hub.limits.feed_run) {
+            match run.feed.take_run(session, &self.status, &hub) {
                 feeds::Run::Empty(end) => run.idle_at = end,
-                feeds::Run::Taken(taken) => {
-                    run.events.extend(taken.into_iter().map(|(order, taken)| {
-                        let charge = hub.charge_fed(&self.status, taken.charge);
-                        (order, taken, charge)
-                    }));
-                }
+                feeds::Run::Taken(taken) => run.events.extend(taken),
                 feeds::Run::Gone => {
                     run.gone = true;
                     gone.push(Arc::clone(&run.feed));
@@ -2863,7 +3079,9 @@ impl OutboundReceiver {
         if !gone.is_empty()
             && let Ok(mut list) = self.status.feeds.lock()
         {
-            list.retain(|feed| !gone.iter().any(|g| Arc::ptr_eq(g, feed)));
+            // A concurrent rejoin may already have installed a membership.
+            list.retain(|feed| !gone.iter().any(|g| Arc::ptr_eq(g, feed))
+                || feed.contains(session, &self.status));
         }
         let best = runs
             .iter()
@@ -2968,6 +3186,7 @@ pub enum CloseCause {
 #[derive(Debug)]
 pub struct OutboundClosed {
     pub reason: &'static str,
+    failure_site: Option<&'static std::panic::Location<'static>>,
     pub cause: CloseCause,
     /// Live sessions when it closed (the client's `loggedOnUserCount`).
     pub logged_on_users: usize,
@@ -2976,7 +3195,12 @@ pub struct OutboundClosed {
 }
 impl std::fmt::Display for OutboundClosed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.reason)
+        f.write_str(self.reason)?;
+        if let Some(site) = self.failure_site {
+            let module = site.file().rsplit(['/', '\\']).next().unwrap_or("delivery");
+            write!(f, " at {module}:{}", site.line())?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for OutboundClosed {}
@@ -3118,6 +3342,7 @@ fn matches_recipient(slot: &Slot, recipient: &ChatRecipient) -> bool {
 fn recipient_live(slot: &Slot, recipient: &ChatRecipient) -> bool {
     slot_live(slot) && matches_recipient(slot, recipient) && selection_live(&recipient.lease)
 }
+#[track_caller]
 fn close_slot(slot: &mut Slot, reason: CloseReason) {
     slot.status.close(reason);
     slot.queue.clear();
@@ -3440,6 +3665,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transition_wakes_only_when_its_own_delivery_can_clear() -> Result<()> {
+        let hub = hub(2);
+        let (a, mut rx, _a_marker, pilot) = selected(&hub, 1);
+        let (_b, mut other, _b_marker, peer) = selected(&hub, 2);
+        ChatDelivery::reserve(&*hub, &batch(&pilot, 1)).map_err(|_| anyhow!("old frame"))?.commit();
+        let id = a.identity();
+        let movement = hub.begin_selected_transition(id, hub.live_selected(id).unwrap())?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let counter = Arc::new(WakeCounter::default());
+        let mut waiting = Box::pin(movement.seal_by(deadline));
+        assert!(poll_once(waiting.as_mut(), &counter).is_pending());
+        for seq in 1..=64 {
+            ChatDelivery::reserve(&*hub, &batch(&peer, seq)).map_err(|_| anyhow!("peer frame"))?.commit();
+            other.recv().await?.unwrap().written();
+        }
+        assert_eq!(counter.0.load(Ordering::Acquire), 0);
+        let old = rx.recv().await?.unwrap();
+        assert_eq!(counter.0.load(Ordering::Acquire), 0);
+        old.written();
+        assert_eq!(counter.0.load(Ordering::Acquire), 1);
+        assert!(waiting.await?);
+        assert!(movement.try_seal()?);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn transition_reregisters_for_last_feed_write_then_skill_ack() -> Result<()> {
+        let hub = hub(1);
+        let (session, receiver, _marker, recipient) = selected(&hub, 1);
+        let id = session.identity();
+        let old = hub.live_selected(id).unwrap();
+        let feed = hub.feed();
+        feed.subscribe(&recipient)?;
+        feed.append(&ChatDelivery::prepare_feed_event(&*hub, &event(1))?)?;
+        let skill = hub.pin_skill_context(id, old)?;
+        let movement = hub.begin_selected_transition(id, old)?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let counter = Arc::new(WakeCounter::default());
+        let mut waiting = Box::pin(movement.seal_by(deadline));
+        assert!(poll_once(waiting.as_mut(), &counter).is_pending());
+        let first = receiver.try_take().unwrap();
+        assert_eq!(sequence(&first)?, 1);
+        first.written();
+        assert_eq!(counter.0.load(Ordering::Acquire), 1);
+        assert!(poll_once(waiting.as_mut(), &counter).is_pending());
+        drop(skill);
+        assert_eq!(counter.0.load(Ordering::Acquire), 2);
+        assert!(waiting.await?);
+        Ok(())
+    }
+    #[tokio::test]
     async fn multi_character_reservation_is_hidden_atomic_and_requires_sender() -> Result<()> {
         let hub = hub(3);
         let (sender, _sender_rx, _sender_marker, source) = selected(&hub, 1);
@@ -3488,6 +3763,71 @@ mod tests {
         assert_eq!(sequence(&a_rx.recv().await?.unwrap())?, 42);
         assert_eq!(sequence(&b_rx.recv().await?.unwrap())?, 42);
         assert_eq!(hub.usage().messages, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn skill_preparation_waits_for_publish_and_recovers_after_a_cancelled_move() -> Result<()> {
+        let hub = hub(1);
+        let (session, _rx, _marker, _) = selected(&hub, 1);
+        let id = session.identity();
+        let old = hub.live_selected(id).unwrap();
+        let next = SelectedIdentity { context_revision: 2, ..old };
+        for committed in [false, true] {
+            let movement = hub.begin_selected_transition(id, old)?;
+            assert!(movement.try_seal()?);
+            // The socket still presents the old identity even after SQL
+            // moves to the next revision. Neither may begin a new skill read.
+            assert_eq!(hub.live_selected(id), Some(old));
+            assert!(matches!(hub.pin_skill_context(id, old), Err(SelectedReserveError::Transition)));
+            assert!(matches!(hub.pin_skill_context(id, next), Err(SelectedReserveError::Stale)));
+            if committed {
+                movement.commit(next)?;
+                assert!(matches!(hub.pin_skill_context(id, old), Err(SelectedReserveError::Stale)));
+                drop(hub.pin_skill_context(id, next)?);
+            } else {
+                drop(movement);
+                drop(hub.pin_skill_context(id, old)?);
+            }
+        }
+        assert_eq!(hub.usage().messages, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_move_waits_for_the_skill_ack_even_after_the_last_write() -> Result<()> {
+        let hub = hub(1);
+        let (session, mut receiver, _marker, _) = selected(&hub, 1);
+        let id = session.identity();
+        let old = hub.live_selected(id).unwrap();
+        let pin = hub.pin_skill_context(id, old)?;
+        assert!(matches!(hub.pin_skill_context(id, old), Err(SelectedReserveError::Transition)));
+        let movement = hub.begin_selected_transition(id, old)?;
+        assert!(!movement.try_seal()?);
+        let frame = Arc::new(SelectedEvent {
+            name: "OnSkillTrained",
+            arguments: Arc::clone(&event(1).arguments),
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let receipt = WriteReceipt::new(move |ok| {
+            if ok {
+                let _ = tx.send(pin);
+            }
+        });
+        hub.try_reserve_selected_with_receipt(id, old, &[frame], receipt)?.commit();
+        assert_eq!(hub.usage().messages, 1);
+        receiver.recv().await?.unwrap().written();
+        let ack = rx.await?;
+        assert_eq!(hub.usage().messages, 0);
+        let observed = hub.capacity_revision();
+        assert!(!movement.try_seal()?);
+        drop(ack);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            hub.wait_capacity_change(observed),
+        ).await?;
+        assert!(movement.try_seal()?);
+        movement.commit(SelectedIdentity { context_revision: 2, ..old })?;
         Ok(())
     }
 
@@ -3561,6 +3901,242 @@ mod tests {
         assert!(transition.try_seal()?);
         Ok(())
     }
+    #[tokio::test]
+    async fn draining_a_feed_with_unaffected_chat_does_not_block_relocation() -> Result<()> {
+        use anyhow::Context as _;
+        let hub = hub(1);
+        let (session, receiver, _marker, recipient) = selected(&hub, 1);
+        let id = session.identity();
+        let old = hub.live_selected(id).unwrap();
+        let feed = hub.feed();
+        feed.subscribe(&recipient)?;
+        feed.append(&ChatDelivery::prepare_feed_event(&*hub, &event(1))?)?;
+        let barrier = hub.begin_selected_relocation(id, old, BTreeSet::new())?;
+        assert!(!barrier.try_seal()?);
+        hub.reserve_deferred(&batch(&recipient, 2))
+            .map_err(|_| anyhow!("unaffected channel"))?.commit();
+        let first = receiver.try_take().context("missing old feed")?;
+        assert_eq!(sequence(&first)?, 1);
+        assert!(!barrier.try_seal()?);
+        first.written();
+        // Whether held or already queued, this peer must arrive exactly once.
+        let before = receiver.try_take();
+        let wrote_before = before.is_some();
+        if let Some(message) = before {
+            assert_eq!(sequence(&message)?, 2);
+            message.written();
+        }
+        assert!(barrier.try_seal()?, "post-seal chat counted as an old frame");
+        barrier.mark_relocation_committed()?;
+        barrier.commit(SelectedIdentity { context_revision: 2, ..old })?;
+        if !wrote_before {
+            let message = receiver.try_take().context("missing held peer")?;
+            assert_eq!(sequence(&message)?, 2);
+            message.written();
+        }
+        assert!(receiver.try_take().is_none());
+        assert_eq!(hub.usage().messages, 0);
+        Ok(())
+    }
+    #[test]
+    fn personal_update_follows_the_same_lease_only() -> Result<()> {
+        let hub = hub(1);
+        let (session, receiver, _marker, recipient) = selected(&hub, 1);
+        let id = session.identity();
+        let old = hub.live_selected(id).unwrap();
+        let update = crate::wallet_transfer_service::balance_event(
+            old.character_id, 12_345, Limits::default())?;
+        let prepared = hub.prepare_event(&update)?;
+        let barrier = hub.begin_selected_transition(id, old)?;
+        assert!(barrier.try_seal()?);
+        let next = SelectedIdentity { context_revision: 2, ..old };
+        barrier.commit(next)?;
+        assert!(hub.deliver_personal(recipient.clone(), &update, &prepared));
+        let frame = receiver.try_take().expect("same character after transfer");
+        assert!(frame.is_live());
+        frame.written();
+        let replacement = ChatSelectionMarker::test_new();
+        session.bind_chat(next.character_id, next.context_revision, Arc::downgrade(&replacement))?;
+        assert!(!hub.deliver_personal(recipient, &update, &prepared));
+        assert_eq!(hub.live_selected(id), Some(next));
+        assert!(matches!(receiver.try_recv(), Receive::Wait));
+        assert_eq!(hub.usage().messages, 0);
+        Ok(())
+    }
+    #[test]
+    fn interleaved_publications_touch_only_their_original_sessions() -> Result<()> {
+        let hub = hub(3);
+        let (_a, left, _ma, one) = selected(&hub, 1);
+        let (_b, middle, _mb, two) = selected(&hub, 2);
+        let (_c, right, _mc, three) = selected(&hub, 3);
+        let first = reserve(&hub, &batch(&one, 1));
+        let cancelled = reserve(&hub, &batch(&two, 2));
+        let mut both = batch(&one, 3);
+        both.extend(batch(&three, 3));
+        reserve(&hub, &both).commit();
+        assert!(left.try_take().is_none());
+        assert_eq!(sequence(&right.try_take().unwrap())?, 3);
+        drop(cancelled);
+        assert!(middle.try_take().is_none());
+        first.commit();
+        for n in [1, 3] {
+            let frame = left.try_take().expect("ordered left recipient");
+            assert_eq!(sequence(&frame)?, n);
+            frame.written();
+        }
+        assert_eq!(hub.usage().messages, 0);
+        Ok(())
+    }
+    #[test]
+    fn personal_wallet_and_order_updates_survive_move_and_rollback_once() -> Result<()> {
+        for commit in [true, false] {
+            let hub = hub(1);
+            let (session, receiver, _marker, recipient) = selected(&hub, 1);
+            let id = session.identity();
+            let old = hub.live_selected(id).unwrap();
+            let barrier = hub.begin_selected_transition(id, old)?;
+            assert!(barrier.try_seal()?);
+            let wallet = crate::wallet_transfer_service::balance_event(
+                old.character_id, 12_345, Limits::default())?;
+            let order = Arc::new(SelectedEvent {
+                name: "OnOwnOrderChanged",
+                arguments: Arc::new(Graph {
+                    root: 3, nodes: vec![Value::None, Value::Bytes(b"Expiry".to_vec()),
+                        Value::Bool(false), Value::Tuple(vec![0, 1, 2])],
+                }),
+            });
+            let mut admitted = Vec::new();
+            for event in [&wallet, &order] {
+                hub.notify_online_tracked(&[recipient.character_id], event, &mut |c| admitted.push(c));
+            }
+            assert!(receiver.try_take().is_none());
+            assert_eq!(admitted, [old.character_id, old.character_id]);
+            // Location-bound frames and someone else's account cannot follow.
+            let other = crate::wallet_transfer_service::balance_event(
+                old.character_id + 1, 10_000, Limits::default())?;
+            hub.notify_online(&[recipient.character_id], &other);
+            hub.notify_online(&[recipient.character_id], &Arc::new(SelectedEvent {
+                name: "OnItemChange", arguments: event(3).arguments.clone(),
+            }));
+            if commit {
+                barrier.commit(SelectedIdentity { context_revision: 2, ..old })?;
+            } else {
+                drop(barrier);
+            }
+            for expected in ["OnAccountChange", "OnOwnOrderChanged"] {
+                let message = receiver.try_take().expect("missing personal update");
+                assert!(message.is_live());
+                let bytes = message.encode(Limits::default())?;
+                assert!(bytes.windows(expected.len()).any(|v| v == expected.as_bytes()));
+                message.written();
+            }
+            assert!(receiver.try_take().is_none());
+            assert_eq!(hub.usage().messages, 0);
+        }
+        Ok(())
+    }
+    #[test]
+    fn feed_cursor_and_receipt_are_taken_together_across_a_move() -> Result<()> {
+        let hub = hub(1);
+        let (session, receiver, _marker, recipient) = selected(&hub, 1);
+        let id = session.identity();
+        let old = hub.live_selected(id).unwrap();
+        let feed = hub.feed();
+        feed.subscribe(&recipient)?;
+        feed.append(&ChatDelivery::prepare_feed_event(&*hub, &event(1))?)?;
+        let barrier = hub.begin_selected_transition(id, old)?;
+        feed.append(&ChatDelivery::prepare_feed_event(&*hub, &event(2))?)?;
+        let feeds::Run::Taken(in_flight) = feed.take_run(id.session_id, &receiver.status, &hub) else {
+            panic!("missing old feed run")
+        };
+        assert_eq!(in_flight.len(), 1);
+        assert!(!barrier.try_seal()?);
+        drop(in_flight);
+        assert!(barrier.try_seal()?);
+        assert!(matches!(receiver.try_recv(), Receive::Wait));
+        barrier.commit(SelectedIdentity { context_revision: 2, ..old })?;
+        let after = receiver.try_take().expect("post-move frame");
+        assert_eq!(sequence(&after)?, 2);
+        after.written();
+        assert!(matches!(receiver.try_recv(), Receive::Wait));
+        Ok(())
+    }
+    #[test]
+    fn leaving_an_idle_feed_releases_it_without_another_append() -> Result<()> {
+        let hub = hub(1);
+        let (_session, receiver, _marker, recipient) = selected(&hub, 1);
+        for _ in 0..16 {
+            let feed = hub.feed();
+            feed.subscribe(&recipient)?;
+            assert!(matches!(receiver.try_recv(), Receive::Wait));
+            feed.unsubscribe(recipient.session_id);
+            assert!(matches!(receiver.try_recv(), Receive::Wait));
+            assert_eq!(feed.members(), 0);
+            assert!(receiver.status.feeds.lock().unwrap().is_empty());
+            assert!(receiver.runs.lock().unwrap().is_empty());
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn deferred_chat_committed_during_a_sealed_move_waits_for_the_new_context() -> Result<()> {
+        let hub = hub(1);
+        let (session, mut receiver, _marker, recipient) = selected(&hub, 1);
+        let id = session.identity();
+        let old = hub.live_selected(id).unwrap();
+        let next = SelectedIdentity { context_revision: 2, ..old };
+        let barrier = hub.begin_selected_relocation(id, old, BTreeSet::new())?;
+        assert!(barrier.try_seal()?);
+        barrier.mark_relocation_committed()?;
+        let peer = hub.reserve_deferred(&batch(&recipient, 1)).map_err(|_| anyhow!("deferred peer"))?;
+        peer.commit();
+        assert_eq!(hub.live_selected(id), Some(old));
+        assert!(matches!(receiver.try_recv(), Receive::Wait));
+        reserve(&hub, &batch(&recipient, 2)).commit();
+        barrier.commit(next)?;
+        assert_eq!(hub.live_selected(id), Some(next));
+        for expected in [1, 2] {
+            let frame = receiver.recv().await?.unwrap();
+            assert!(frame.is_live());
+            assert_eq!(sequence(&frame)?, expected);
+            frame.written();
+        }
+        assert_eq!(hub.usage().messages, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_chat_held_across_a_move_or_rollback_keeps_the_same_lease() -> Result<()> {
+        for committed in [false, true] {
+            let hub = hub(1);
+            let (session, mut receiver, _marker, recipient) = selected(&hub, 1);
+            let id = session.identity();
+            let old = hub.live_selected(id).unwrap();
+            let next = SelectedIdentity { context_revision: 2, ..old };
+            let barrier = hub.begin_selected_relocation(id, old, BTreeSet::new())?;
+            assert!(barrier.try_seal()?);
+            let delayed = hub.reserve_deferred(&batch(&recipient, 3)).map_err(|_| anyhow!("deferred peer"))?;
+            let aborted = hub.reserve_deferred(&batch(&recipient, 4)).map_err(|_| anyhow!("aborted peer"))?;
+            let current = if committed {
+                barrier.mark_relocation_committed()?;
+                barrier.commit(next)?;
+                next
+            } else {
+                drop(barrier);
+                old
+            };
+            drop(aborted);
+            assert_eq!(hub.usage().messages, 1);
+            let following = hub.begin_selected_transition(id, current)?;
+            assert!(!following.try_seal()?);
+            delayed.commit();
+            assert_eq!(hub.live_selected(id), Some(current));
+            assert_eq!(sequence(&receiver.recv().await?.unwrap())?, 3);
+            assert!(following.try_seal()?);
+            assert_eq!(hub.usage().messages, 0);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn deferred_exact_reservation_keeps_unrelated_traffic_flowing() -> Result<()> {
         let hub = hub(1);
@@ -3652,6 +4228,7 @@ mod tests {
         let publication = Box::new(Reservation {
             hub: Arc::downgrade(&hub),
             id: reservation,
+            sessions: ReservationTargets::One(ticket.target.session_id),
             done: false,
             _sender_fence: None,
         });
@@ -4035,6 +4612,9 @@ mod tests {
             Poll::Ready(Ok(None))
         ));
         drop(waiting);
+        let reason = receiver.closed().to_string();
+        assert!(reason.starts_with("outbound authority failed at outbound.rs:"));
+        assert!(!reason.contains(['/', '\\']));
         drop(receiver);
         drop(session);
         assert_eq!(

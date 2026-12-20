@@ -402,6 +402,7 @@ fn image_path(path: &str, prefix: &str, suffix: &str) -> Option<(u64, u32)> {
     let size = match size {
         "32" => 32,
         "64" => 64,
+        "100" if prefix == "/Character/" => 100,
         "128" => 128,
         "256" => 256,
         "512" => 512,
@@ -488,6 +489,13 @@ pub async fn serve(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn station_agent_portrait_size_is_scoped_to_character_images() {
+        assert_eq!(portrait_path("/Character/3012040_100.jpg"), Some((3012040, 100)));
+        assert_eq!(portrait_path("/Character/3012040_101.jpg"), None);
+        assert_eq!(image_path("/Alliance/3012040_100.png", "/Alliance/", ".png"), None);
+    }
 
     async fn setup() -> (
         SocketAddr,

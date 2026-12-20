@@ -113,6 +113,42 @@ fn used(carrier: &Pilot) -> Result<f64> {
 }
 
 #[test]
+fn a_contract_expires_insurance_before_taking_custody_without_a_policy_read() -> Result<()> {
+    use crate::insurance::InsuranceRequest;
+    use crucysian_domain::insurance::{InsurancePrice, InsuranceQuotePublication};
+    let (issuer, buyer) = pilots()?;
+    issuer.db.call(|db| {
+        db.execute_batch(
+            "ALTER TABLE static_npcStations ADD COLUMN operationID INTEGER DEFAULT 1;
+             CREATE TABLE static_cache_2209999(operationID INTEGER,serviceMask INTEGER);
+             INSERT INTO static_cache_2209999 VALUES(1,1048576);
+             ALTER TABLE static_cache_2800006 ADD COLUMN corporationName TEXT;
+             INSERT INTO static_cache_2800006 VALUES(1000113,500001,'Pend Insurance');"
+        )?;
+        Ok(())
+    })?;
+    issuer.db.initialize_new_universe(2)?;
+    let prices = std::collections::BTreeMap::from([(10, InsurancePrice::Positive(10_000))]);
+    let publication = std::sync::Arc::new(InsuranceQuotePublication::new(1, [0xab; 32], [0xcd; 32], 3, prices).unwrap());
+    issuer.db.initialize_new_world_insurance(publication.clone(), 3)?;
+    let ship = issuer.grant(4, 10, 1, true)?;
+    let request = InsuranceRequest {
+        account_id: 1, character_id: issuer.character, expected_context_revision: 1, station_id: STATION, now_filetime: NOW,
+    };
+    let purchase = issuer.db.purchase_personal_insurance(request, ship, 5.0, false, publication, |_| Ok(()))?;
+    let end = purchase.purchase.contract.end_filetime as i64;
+    let issue = |now| issuer.db.create_contract(NewContract { now, ..terms(&issuer, ship, 1, buyer.character) });
+    assert!(matches!(issue(end - 1), Err(Error::Refused("ConInsuredShip"))));
+    issue(end + DAY)?;
+    let expiry: (i64, i64) = issuer.db.read(move |db| {
+        Ok(db.query_row("SELECT count(*),max(occurred_filetime) FROM insurance_contract_events WHERE ship_id=?1 AND event_kind=4",
+            [ship as i64], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    })?;
+    assert_eq!(expiry, (1, end));
+    Ok(())
+}
+
+#[test]
 fn a_delivery_must_fit_and_occupies_its_declared_volume() -> Result<()> {
     let Delivery { carrier, wrap, .. } = delivery(25_000)?;
     assert!(matches!(

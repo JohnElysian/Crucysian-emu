@@ -1,6 +1,35 @@
 {
   "entries": [
     {
+      "date": "20 December 2026",
+      "title": "A busier New Eden",
+      "summary": "Run missions for agents, build ships and trade with pilots who live in your universe.",
+      "sections": [
+        {
+          "heading": "Player Bots",
+          "changes": [
+            "Turn on **Player Bots** in Setup to see the recommended population for your PC. Pilots train skills, mine, hunt pirates and place market orders using their own ISK.",
+            "**Pilots can attack you by default.** To opt out, open Change defaults in Setup, choose Combat & Local and switch off Attack human players.",
+            "Open **PlayerBots.bat** on the host to follow a pilot, check who is trading, pause activity or recall the population."
+          ]
+        },
+        {
+          "heading": "Agent missions",
+          "changes": [
+            "Talk to a **Security** agent to hunt pirates or a **Distribution** agent to haul cargo. Your journal tracks the assignment and where to go next.",
+            "Pilots can take these jobs too, working towards higher levels as their standings, skills and ships improve. Some encounters and rewards are reconstructed."
+          ]
+        },
+        {
+          "heading": "Industry and trade",
+          "changes": [
+            "Use a blueprint and minerals to manufacture ammunition, modules and ships at a station.",
+            "Player Bot corporations can pool ISK for ship blueprints. Hosts can change this under **Market & groups** in Setup."
+          ]
+        }
+      ]
+    },
+    {
       "date": "11 December 2026",
       "title": "New Eden fights back",
       "summary": "Pirates carry loot, the law chases you, and losing a ship finally means something.",

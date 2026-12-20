@@ -1,4 +1,4 @@
-//! Cargo in space: the one storage authority for player wrecks and jetcans
+//! Cargo in space: the one storage authority for loot-bearing wrecks and jetcans
 //! standing in a solar system (`space_containers`, schema 38), the jettison that
 //! creates a can, the rules of who may take from one (`LootPermit`), and how a
 //! container leaves: an emptied jetcan at once, any container at its expiry, both
@@ -52,7 +52,7 @@ pub const NOT_OWNER: &str = "AbandonWreckNotOwner";
 
 /// Schema 38. A container's row is history: it stays after the container is
 /// destroyed (`gone`), and only the live ones are indexed for a system's spawn,
-/// soonest to expire first. Kinds: 1 jetcan (group 12), 2 player wreck (186), 3
+/// soonest to expire first. Kinds: 1 jetcan (group 12), 2 wreck (186), 3
 /// corpse (14).
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(r#"
@@ -242,21 +242,57 @@ pub(crate) fn live(tx: &Transaction<'_>, system: i64, item: i64, at_sim: i64) ->
 /// and answer its row as committed: the one source of its expiry.
 pub(crate) fn insert_container(tx: &Transaction<'_>, system: i64, container: SpaceContainer) -> Result<SpaceContainer> {
     let SpaceContainer { item_id, kind, owner, owner_corporation, launcher, emptied, created_sim, expires_sim, .. } = container;
-    tx.prepare_cached("INSERT INTO space_containers VALUES(?1,?2,?3,?4,?5,?6,0,?7,?8,?9,0)")?.execute(params![
+    tx.prepare_cached("INSERT INTO space_containers VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0)")?.execute(params![
         id(item_id)?, system, kind as i64, id(owner)?, id(owner_corporation)?,
-        launcher.map(id).transpose()?, emptied, created_sim, expires_sim
+        launcher.map(id).transpose()?, container.abandoned, emptied, created_sim, expires_sim
     ])?;
     Ok(container)
 }
 
-/// An NPC's wreck with loot in it, until now only in its system's memory.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LootedWreck {
-    /// Its row to be: `item_id` is a reserved item ID (`Storage::reserve_item_ids`).
-    pub container: SpaceContainer,
+/// Loot is rolled once at the kill. The storage worker allocates all item IDs
+/// and commits the wreck before the system exposes it to any pilot.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct NpcWreck {
+    pub system: u64,
+    pub type_id: u32,
+    pub owner: u64,
+    pub owner_corporation: u64,
+    pub launcher: Option<u64>,
+    pub created_sim: i64,
+    pub expires_sim: i64,
     pub position: [f64; 3],
     /// What it holds: a type and how many.
     pub loot: Vec<(u32, u32)>,
+}
+
+pub(super) fn record_wreck(tx: &Transaction<'_>, wreck: &NpcWreck) -> Result<SpaceContainer> {
+    if wreck.loot.is_empty() || wreck.loot.len() > super::combat::MAX_LOST_ITEMS
+        || wreck.loot.iter().any(|&(ty, count)| ty == 0 || count == 0)
+    {
+        return Err(Error::Invalid("invalid NPC wreck loot"));
+    }
+    let (owner, system) = (id(wreck.owner)?, id(wreck.system)?);
+    let items = characters::allocate_item_batch(tx, &characters::StaticIdCheck::load(tx)?, wreck.loot.len() + 1)?;
+    let item = items[0];
+    super::combat::place_in_space(tx, item, u64::from(wreck.type_id), owner, system, super::space::finite(wreck.position)?)?;
+    let container = insert_container(tx, system, SpaceContainer {
+        item_id: item as u64,
+        type_id: wreck.type_id,
+        kind: ContainerKind::Wreck,
+        owner: wreck.owner,
+        owner_corporation: wreck.owner_corporation,
+        launcher: wreck.launcher,
+        abandoned: false,
+        emptied: false,
+        created_sim: wreck.created_sim,
+        expires_sim: wreck.expires_sim,
+    })?;
+    let mut insert = tx.prepare_cached("INSERT INTO items VALUES(?1,?2,?3,?4,?5)")?;
+    for (stack, &(type_id, quantity)) in items.into_iter().skip(1).zip(&wreck.loot) {
+        insert.execute(params![stack, type_id, owner, item, quantity])?;
+        item_moves::restore_metadata(tx, stack, 0, 0)?;
+    }
+    Ok(container)
 }
 
 /// How long a wreck of this type stays once empty (attribute 1162).
@@ -371,6 +407,24 @@ enum RetirementProgress {
 
 fn retire_container_batch(conn: &mut Connection, item: i64, at_sim: i64, wreck_system: Option<i64>) -> Result<RetirementProgress> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = retire_in_transaction(&tx, item, at_sim, wreck_system)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Salvage moved every child into its successor. Retire the shell under the
+/// very same commit as those moves and the pilot's materials, or undo it all.
+pub(super) fn retire_salvaged_wreck(tx: &Transaction<'_>, item: i64, system: i64, at_sim: i64) -> Result<()> {
+    if tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE location_id=?1)")?
+        .query_row([item], |row| row.get::<_, bool>(0))?
+        || retire_in_transaction(tx, item, at_sim, Some(system))? != RetirementProgress::Retired
+    {
+        return Err(Error::Conflict("salvage did not retire an empty wreck"));
+    }
+    Ok(())
+}
+
+fn retire_in_transaction(tx: &Transaction<'_>, item: i64, at_sim: i64, wreck_system: Option<i64>) -> Result<RetirementProgress> {
     let row: Option<(i64, bool, i64, i64, i64)> = tx
         .prepare_cached("SELECT solar_system_id,gone,expires_sim,kind,created_sim FROM space_containers WHERE item_id=?1")?
         .query_row([item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
@@ -419,11 +473,10 @@ fn retire_container_batch(conn: &mut Connection, item: i64, at_sim: i64, wreck_s
     } else {
         format!("{}_{item}_{}", kind.name(), items[0])
     };
-    destruction::destroy(&tx, &operation, kind, None, Some(system as u64), at_sim, &items)?;
+    destruction::destroy(tx, &operation, kind, None, Some(system as u64), at_sim, &items)?;
     if retired {
-        leave_space(&tx, item)?;
+        leave_space(tx, item)?;
     }
-    tx.commit()?;
     Ok(if retired { RetirementProgress::Retired } else { RetirementProgress::More })
 }
 
@@ -450,7 +503,7 @@ pub struct StandingDebris {
 
 impl Storage {
     /// What stands in a system at its spawn: its
-    /// jetcans, player wrecks and corpses from the live index, at most `limit`, the
+    /// jetcans, wrecks and corpses from the live index, at most `limit`, the
     /// soonest to expire first. History never stops a spawn: rows beyond
     /// the budget are counted in `overflow` and left for later.
     pub fn space_debris(&self, system: u64, limit: usize) -> Result<StandingDebris> {
@@ -488,33 +541,6 @@ impl Storage {
                 0
             };
             Ok(StandingDebris { debris, overflow })
-        })
-    }
-
-    /// Store NPC wrecks a pilot is about to reach into, so that what they hold moves as
-    /// any items do. One already stored is left as it stands. Answers their rows.
-    pub fn stand_looted_wrecks(&self, system: u64, wrecks: Vec<LootedWreck>) -> Result<Vec<SpaceContainer>> {
-        self.call(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let static_ids = characters::StaticIdCheck::load(&tx)?;
-            let mut standing = Vec::with_capacity(wrecks.len());
-            for LootedWreck { container, position, loot } in wrecks {
-                let wreck = id(container.item_id)?;
-                if let Some(row) = container_by_id(&tx, wreck)? {
-                    standing.push(row);
-                    continue;
-                }
-                let (owner, system) = (id(container.owner)?, id(system)?);
-                super::combat::place_in_space(&tx, wreck, u64::from(container.type_id), owner, system, super::space::finite(position)?)?;
-                standing.push(insert_container(&tx, system, container)?);
-                let items = characters::allocate_item_batch(&tx, &static_ids, loot.len())?;
-                for (item, (type_id, quantity)) in items.into_iter().zip(loot) {
-                    tx.prepare_cached("INSERT INTO items VALUES(?1,?2,?3,?4,?5)")?.execute(params![item, type_id, owner, wreck, quantity])?;
-                    item_moves::restore_metadata(&tx, item, 0, 0)?;
-                }
-            }
-            tx.commit()?;
-            Ok(standing)
         })
     }
 
@@ -656,6 +682,9 @@ impl Storage {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::space_events::{EventResult, SpaceEvent};
+    use crate::space_salvage::{SalvageOutcome, SalvageRequest};
+    use std::sync::Arc;
     use crate::item_moves::{
         ItemMerge, ItemMove, MoveTarget,
         tests::{AMMO, CAN, CORPSE, DRONE, Pilot, WRECK},
@@ -842,29 +871,124 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// An NPC's wreck is stored once, with its loot, however often a pilot reaches in.
-    #[test]
-    fn an_opened_npc_wreck_stands_once_with_its_loot() -> Result<()> {
-        let (owner, request, _, _, _) = two_pilots()?;
-        let wreck = owner.db.reserve_item_ids(1)?[0];
-        let container = SpaceContainer {
-            item_id: wreck, type_id: WRECK as u32, kind: ContainerKind::Wreck, owner: owner.character, owner_corporation: 5,
-            launcher: None, abandoned: false, emptied: false, created_sim: AT, expires_sim: AT + PLAYER_WRECK_LIFETIME,
-        };
-        let looted = LootedWreck { container, position: [1.0e10, -2.5e9, 3.0e8], loot: vec![(AMMO as u32, 25)] };
-        for _ in 0..2 {
-            let standing = owner.db.stand_looted_wrecks(7, vec![looted.clone()])?;
-            assert_eq!(standing.iter().map(|row| (row.item_id, row.owner)).collect::<Vec<_>>(), [(wreck, owner.character)]);
+    fn npc_wreck(owner: &Pilot, loot: Vec<(u32, u32)>) -> Arc<SpaceEvent> {
+        Arc::new(SpaceEvent::Wreck(NpcWreck {
+            system: 7, type_id: WRECK as u32, owner: owner.character, owner_corporation: 5,
+            launcher: Some(99), created_sim: AT, expires_sim: AT + PLAYER_WRECK_LIFETIME,
+            position: [1.0e10, -2.5e9, 3.0e8], loot,
+        }))
+    }
+
+    fn salvage(pilot: &Pilot, request: MoveRequest, wreck: u64) -> SalvageRequest {
+        SalvageRequest {
+            character: pilot.character, ship: pilot.ship, system: 7, context: request.expected_context_revision,
+            at_sim: AT + 1000, wreck: Some(wreck), position: [1.0e10, -2.5e9, 3.0e8],
+            hold_capacity: 100.0, materials: vec![(AMMO as u32, 3)],
         }
+    }
+
+    #[test]
+    fn an_unopened_npc_wreck_survives_unload_restart_and_redelivery() -> Result<()> {
+        let (owner, request, _, _, _) = two_pilots()?;
+        let event = npc_wreck(&owner, vec![(AMMO as u32, 25)]);
+        let EventResult::Wreck(Some(row)) = owner.db.record_space_event([1; 16], event.clone())? else { panic!() };
+        let owner = owner.restarted()?;
         let debris = owner.db.space_debris(7, 4)?.debris;
         assert!(debris.len() == 1 && !debris[0].debris.empty);
+        assert_eq!(debris[0].debris.container, row);
+        assert_eq!(debris[0].position, [1.0e10, -2.5e9, 3.0e8]);
+        assert_eq!((row.owner, row.launcher, row.expires_sim), (owner.character, Some(99), AT + PLAYER_WRECK_LIFETIME));
+        assert_eq!(owner.db.record_space_event([1; 16], event.clone())?, EventResult::Wreck(Some(row)));
+        let wreck = row.item_id;
         assert_eq!(count(&owner.db, "SELECT count(*) FROM items i JOIN space_containers c ON i.location_id=c.item_id")?, 1);
         let item = owner.db.call(move |conn| Ok(conn.query_row("SELECT id FROM items WHERE location_id=?1", [wreck as i64], |r| r.get::<_, i64>(0))?))? as u64;
-        let reached = MoveRequest { reached: [wreck, 0], at_sim_time: AT + 100, ..request };
+        let reached = MoveRequest { reached: [wreck, 0], at_sim_time: AT + 301 * TICKS_PER_SECOND, ..request };
         let hold = MoveTarget::Item { item_id: owner.ship, flag: None, capacity: None };
         let taken = owner.db.move_items(reached, hold, vec![ItemMove { item_id: item, source_id: wreck, quantity: None }], |_| Ok(()))?;
         assert!(taken.receipt.space[0].emptied);
         assert_eq!(owner.row(item)?.1, 25);
+        assert!(owner.db.retire_space_container(wreck, row.expires_sim)?);
+        assert_eq!(owner.db.record_space_event([1; 16], event)?, EventResult::Wreck(None));
+        assert!(owner.db.space_debris(7, 4)?.debris.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn looting_and_salvage_in_either_commit_order_leave_one_copy_of_the_loot() -> Result<()> {
+        for take_first in [true, false] {
+            let (owner, request, pilot, pilot_request, _) = two_pilots()?;
+            let event = npc_wreck(&owner, vec![(AMMO as u32, 5)]);
+            let EventResult::Wreck(Some(row)) = owner.db.record_space_event([4; 16], event.clone())? else { panic!() };
+            let wreck = row.item_id;
+            let item = owner.db.call(move |conn| Ok(conn.query_row(
+                "SELECT id FROM items WHERE location_id=?1", [id(wreck)?], |r| r.get::<_, u64>(0),
+            )?))?;
+            let take = |source, time| {
+                let reached = MoveRequest { reached: [source, 0], at_sim_time: time, ..request };
+                let hold = MoveTarget::Item { item_id: owner.ship, flag: None, capacity: None };
+                let movement = ItemMove { item_id: item, source_id: source, quantity: None };
+                owner.db.move_items(reached, hold, vec![movement], |_| Ok(()))
+            };
+            if take_first {
+                assert!(take(wreck, AT + 100)?.receipt.space[0].emptied);
+            }
+            let request = salvage(&pilot, pilot_request, wreck);
+            let SalvageOutcome::Salvaged { can, .. } = pilot.db.salvage_wreck(request.clone())? else { panic!() };
+            assert_eq!(can.is_none(), take_first);
+            assert!(take(wreck, AT + 1100).is_err());
+            if let Some(can) = can {
+                assert_eq!(owner.row(item)?.0, can.item_id as i64);
+                take(can.item_id, AT + 1200)?;
+            }
+            assert_eq!(owner.row(item)?, (owner.ship as i64, 5, i64::from(crucysian_domain::flags::CARGO)));
+            assert!(pilot.db.salvage_wreck(request).is_err());
+            assert_eq!(pilot.db.ship_cargo(pilot.ship)?, [[AMMO as i64, 3]]);
+            assert_eq!(owner.db.record_space_event([4; 16], event)?, EventResult::Wreck(None));
+            assert!(owner.db.space_debris(7, 4)?.debris.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_salvage_rolls_back_then_moves_all_abandoned_stacks_and_pays_once() -> Result<()> {
+        let (owner, _, pilot, request, _) = two_pilots()?;
+        let event = npc_wreck(&owner, vec![(AMMO as u32, 1); 17]);
+        let EventResult::Wreck(Some(row)) = owner.db.record_space_event([2; 16], event.clone())? else { panic!() };
+        owner.db.abandon_space_containers(owner.character, 7, vec![row.item_id], AT + 20)?;
+        let salvage = salvage(&pilot, request, row.item_id);
+        owner.db.call(|conn| Ok(conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_cleanup BEFORE UPDATE OF expires_sim ON space_containers
+             BEGIN SELECT RAISE(ABORT,'simulated cleanup failure'); END;"
+        )?))?;
+        assert!(matches!(pilot.db.salvage_wreck(salvage.clone()), Err(Error::Sql(_))));
+        assert!(pilot.db.ship_cargo(pilot.ship)?.is_empty());
+        let remaining = owner.db.space_debris(7, 4)?.debris;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].debris.container, SpaceContainer { abandoned: true, ..row });
+        owner.db.call(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_cleanup")?))?;
+        let SalvageOutcome::Salvaged { can: Some(can), .. } = pilot.db.salvage_wreck(salvage.clone())? else { panic!() };
+        assert_eq!(can.permit(pilot.character, 9), LootPermit::Abandoned);
+        assert!(pilot.db.salvage_wreck(salvage).is_err());
+        assert_eq!(pilot.db.ship_cargo(pilot.ship)?, [[AMMO as i64, 3]]);
+        assert_eq!(owner.db.record_space_event([2; 16], event)?, EventResult::Wreck(None));
+        drop(pilot);
+        let owner = owner.restarted()?;
+        let remaining = owner.db.space_debris(7, 4)?.debris;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].debris.container, can);
+        assert_eq!(count(&owner.db, "SELECT count(*) FROM items i JOIN space_containers c ON i.location_id=c.item_id WHERE c.kind=1 AND c.gone=0")?, 17);
+        Ok(())
+    }
+
+    #[test]
+    fn salvage_rejects_real_volume_overflow_without_touching_the_wreck_or_paying() -> Result<()> {
+        let (owner, _, pilot, request, _) = two_pilots()?;
+        let event = npc_wreck(&owner, vec![(AMMO as u32, 27_501)]);
+        let EventResult::Wreck(Some(row)) = owner.db.record_space_event([3; 16], event)? else { panic!() };
+        let result = pilot.db.salvage_wreck(salvage(&pilot, request, row.item_id))?;
+        assert!(matches!(result, SalvageOutcome::TooMuchLoot { volume: 27_501.0, most: 27_500.0 }));
+        assert_eq!(owner.db.space_debris(7, 4)?.debris[0].debris.container, row);
+        assert!(pilot.db.ship_cargo(pilot.ship)?.is_empty());
         Ok(())
     }
 

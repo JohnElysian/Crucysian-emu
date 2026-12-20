@@ -351,7 +351,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         characters::tests::{command, fixture, skill_manifest},
@@ -363,7 +363,7 @@ mod tests {
     };
     use crucysian_domain::roles::ROLE_ADMIN;
 
-    struct Stable;
+    pub(crate) struct Stable;
     impl DogmaTransitionEvaluator for Stable {
         fn evaluate(
             &self,
@@ -397,6 +397,142 @@ mod tests {
             capacity,
             recharge_millis: 1000.0,
         }
+    }
+
+    #[test]
+    fn capsule_returns_issue_one_fitted_boardable_rookie_ship_only_where_needed() -> Result<()> {
+        use crate::docked_capsule::CAPSULE_TYPE;
+        use crate::docked_inventory::DockedContainer;
+        use crate::space::{SpaceMove, tests::{commit, request, static_map, undock}};
+
+        let dir = tempfile::tempdir()?;
+        let db = fixture(&dir.path().join("return.sqlite"))?;
+        static_map(&db)?;
+        db.call(|conn| {
+            conn.execute_batch(
+                "INSERT INTO static_npcStations VALUES(60,7,0),(61,7,0),(62,7,1),(63,7,0);
+                 CREATE TABLE static_cache_600004(typeID INTEGER,groupID INTEGER);
+                 CREATE TABLE static_cache_600002(groupID INTEGER,categoryID INTEGER);
+                 INSERT INTO static_cache_600004 VALUES(3300,3),(3301,3),(670,29),(588,237),
+                     (587,25),(3636,53),(3651,54),(34,18);
+                 INSERT INTO static_cache_600002 VALUES(3,16),(29,6),(237,6),(25,6),
+                     (53,7),(54,7),(18,4);
+                 ALTER TABLE static_cache_600004 ADD COLUMN volume REAL DEFAULT 1.0;
+                 ALTER TABLE static_cache_600004 ADD COLUMN capacity REAL DEFAULT 100.0;",
+            )?;
+            Ok(())
+        })?;
+        let mut start = command(1, "Coming Home", 1);
+        start.ship_type_id = 588;
+        let character = db.create_character_transaction(start)?.character_id;
+        let profile = db.character_state_snapshot(1, character)?;
+        db.begin_simulation_clock(100)?;
+        db.initialize_rookie_charges(InitializeRookieCharges {
+            account_id: 1,
+            character_id: character,
+            expected_context_revision: profile.context_revision,
+            expected_data_revision: profile.data_revision,
+            at_sim_time: 100,
+            charges: vec![spec(100.0)],
+            passive_effects: vec![],
+        })?;
+        let evaluator: Arc<dyn DogmaTransitionEvaluator> = Arc::new(Stable);
+        db.register_dogma_transition_evaluator(&evaluator)?;
+        let rules = Arc::clone(skill_manifest().rules());
+        let capsule = db.docked_capsule(1, character, 1, 6)?.item.item.id;
+        let board = |target, op, old_capacity, new_capacity| -> Result<crate::CharacterStateSnapshot> {
+            let before = db.character_state_snapshot(1, character)?;
+            let request = DockedShipRequest {
+                account_id: 1, character_id: character,
+                expected_context_revision: before.context_revision,
+                expected_data_revision: before.data_revision,
+                old_ship_id: before.ship_item_id, new_ship_id: target,
+                now_filetime: 10, at_sim_time: 100,
+            };
+            let BoardingPreview::Ready { before, after, grant_nonce } =
+                db.preview_docked_ship(request, Arc::clone(&rules))?
+            else { panic!("unexpected pending settlement") };
+            let plan = crate::dogma::DogmaBoardingPlan {
+                before_charges: vec![spec(old_capacity)], before_passive_effects: vec![],
+                parked_charges: vec![spec(old_capacity)], embarked_charges: vec![spec(new_capacity)],
+                embarked_passive_effects: vec![], offline_modules: vec![],
+            };
+            let result = db.commit_docked_ship(
+                BoardingCommit { operation: [op; 16], request, before, after, grant_nonce, plan, requirements: vec![] },
+                |_, _, _, _| Ok(Publication(false)),
+            )?;
+            drop(result.publication);
+            db.flush()?;
+            Ok(result.profile)
+        };
+        let pod = board(capsule, 1, 100.0, 50.0)?;
+        assert_eq!(pod.ship_type_id, CAPSULE_TYPE);
+        db.call(move |conn| {
+            // A packaged frigate, another owner's ship and the pilot's loose minerals.
+            conn.execute_batch(&format!(
+                "INSERT INTO items VALUES
+                    (1000000200000,587,{character},61,2),
+                    (1000000200001,587,90000012,60,1),
+                    (1000000200002,34,{character},60,40),
+                    (1000000200003,34,{character},{capsule},1);
+                 INSERT INTO item_metadata VALUES
+                    (1000000200000,4,0),(1000000200001,4,1),
+                    (1000000200002,4,0),(1000000200003,5,0);"
+            ))?;
+            Ok(())
+        })?;
+        let my_starters = || -> Result<Vec<i64>> {
+            db.read(move |conn| {
+                let mut stmt = conn.prepare("SELECT id FROM items WHERE owner_id=?1 AND type_id=588 ORDER BY id")?;
+                let rows = stmt.query_map([character], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+        };
+        let first = my_starters()?;
+        assert_eq!(first.len(), 1);
+        let mut docked = db.character_state_snapshot(1, character)?;
+        // A non-empty capsule cannot collect a hull. Then test each disqualifier alone.
+        for (op, destination) in [(2, 63), (4, 6), (6, 61), (8, 62)] {
+            let space = commit(&db, &docked, undock(docked.docked_station()?), op)?;
+            docked = commit(&db, &space, SpaceMove::Dock { station: destination }, op + 1)?;
+            assert_eq!(my_starters()?, first);
+            if destination == 63 {
+                db.call(|c| Ok(c.execute("UPDATE items SET location_id=63 WHERE id=1000000200003", [])?))?;
+                docked = db.character_state_snapshot(1, character)?;
+            }
+        }
+        let space = commit(&db, &docked, undock(62), 10)?;
+        let home = SpaceMove::Dock { station: 60 };
+        let rejected = db.commit_space_transition(
+            request(&space, home), space.clone(), [11; 16], None,
+            |_, _| Err::<Publication, _>(Error::Conflict("cannot publish dock")),
+        );
+        assert!(matches!(rejected, Err(Error::Conflict("cannot publish dock"))));
+        assert_eq!(my_starters()?, first);
+        assert_eq!(db.character_state_snapshot(1, character)?, space);
+        let arrived = commit(&db, &space, home, 11)?;
+        assert!(matches!(commit(&db, &space, home, 11), Err(Error::Conflict(_))));
+        assert_eq!(arrived.ship_item_id, capsule);
+        let hangar = db.selected_inventory_snapshot(1, character, arrived.context_revision, DockedContainer::Hangar, 20)?;
+        let fresh = hangar.items.iter().find(|row| row.item.type_id == 588).unwrap();
+        assert_eq!((fresh.flag_id, fresh.encoded_singleton, fresh.item.quantity), (4, 1, 1));
+        let replacement = fresh.item.id;
+        let collect_fit = || -> Result<Vec<(u64, u64, u32)>> {
+            let profile = db.character_state_snapshot(1, character)?;
+            let inventory = db.selected_inventory_snapshot(1, character, profile.context_revision, DockedContainer::Item(replacement), 20)?;
+            let mut fit: Vec<_> = inventory.items.iter().map(|i| (i.item.id, i.item.type_id, i.flag_id)).collect();
+            fit.sort_unstable_by_key(|entry| entry.2);
+            Ok(fit)
+        };
+        let fit = collect_fit()?;
+        assert_eq!(fit.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(3636, 27), (3651, 28)]);
+        let space = commit(&db, &arrived, undock(60), 12)?;
+        commit(&db, &space, home, 13)?;
+        assert_eq!(my_starters()?, [first[0], replacement as i64]);
+        assert_eq!(collect_fit()?, fit);
+        let ready = board(replacement, 14, 50.0, 100.0)?;
+        assert_eq!((ready.ship_item_id, ready.ship_type_id, ready.wallet_balance), (replacement, 588, 500_000));
+        db.shutdown()
     }
 
     #[test]

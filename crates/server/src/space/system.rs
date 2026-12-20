@@ -22,11 +22,13 @@ mod kills;
 mod law;
 mod police;
 mod entities;
+mod encounters;
 mod mining;
 mod belts;
 mod areas;
 mod cloaks;
 mod recovery;
+mod writes;
 mod scans;
 pub(crate) use heat::{BurntOut, HeatAction, REPAIR_PASTE};
 pub(crate) use containers::{ContainerState, Debris, JettisonSite, Reach};
@@ -34,6 +36,7 @@ pub(crate) use losses::{LossScene, LossVisual, debris};
 pub(crate) use modules::{ProfileJob, ProfileSink};
 pub(crate) use mining::{MiningJob, MiningOutcome};
 pub(crate) use recovery::{SalvageJob, Salvaged};
+pub(crate) use writes::EventAck;
 pub(in crate::space) use scans::cargo_scan;
 
 use super::SystemSenders;
@@ -46,7 +49,6 @@ use super::combat::{Combat, CombatProfile, Owner, ProfileUpdate, Seat, SeatEntry
 use crate::fitting::banks::WeaponBanks;
 use crucysian_storage::dogma::DogmaAttributeDelta;
 use crucysian_storage::combat_checkpoint::Checkpoint;
-use crucysian_storage::space_cargo::{LootedWreck, SpaceContainer};
 use super::statics::{GateFacts, OWNER_SYSTEM, SystemStatics};
 use super::wire::{self, Action, BallView, DummySlim, ShipSlim, SlimRef};
 use crate::dogma_service::{ShipMotion, attribute_changes_event};
@@ -191,6 +193,19 @@ pub(crate) enum JumpRefusal {
     Criminal(i64),
     Cloaked,
 }
+/// A solar owner refused the handoff before a transition could commit.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq)]
+#[error("departure refused: {self:?}")]
+pub(crate) enum DepartureRefusal {
+    Missing,
+    Busy,
+    InWarp,
+    Jumping,
+    TooFar(f64),
+    Criminal(i64),
+    Cloaked,
+}
+
 #[derive(Debug)]
 pub(crate) enum MoveRefusal {
     Physics(DestinyError),
@@ -205,6 +220,23 @@ impl From<DestinyError> for MoveRefusal {
     fn from(error: DestinyError) -> Self { Self::Physics(error) }
 }
 pub(super) enum Command {
+    Membership {
+        ship: u64,
+        account: u64,
+        previous: u64,
+        revision: u64,
+        guest: crate::docked_services::StationGuest,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Mission {
+        ship: u64,
+        mission: Box<crucysian_storage::missions::Mission>,
+        plan: Arc<crate::missions::catalog::Encounter>,
+        arrival: super::keeper::Arrival,
+        reply: oneshot::Sender<Result<(), &'static str>>,
+    },
+    Acceleration { ship:u64, gate:i64, reply:oneshot::Sender<Result<(),&'static str>> },
+    CloseMission { ticket:i64 },
     MiningFinished { job: MiningJob, outcome: Option<MiningOutcome> },
     /// A salvage storage has committed (None: it could not).
     Salvaged { job: Box<SalvageJob>, done: Option<Box<Salvaged>> },
@@ -272,7 +304,7 @@ pub(super) enum Command {
     KillRightChanged { change: crucysian_storage::killrights::KillRightChange },
     CaptureCombat { ship_id: u64, reply: oneshot::Sender<Option<Checkpoint>> },
     PauseFitting { ship_id: u64, reply: oneshot::Sender<Option<Checkpoint>> },
-    PauseDeparture { ship_id: u64, station: Option<u64>, reply: oneshot::Sender<Option<(Checkpoint, SeatEntry)>> },
+    PauseDeparture { ship_id: u64, station: Option<u64>, reply: oneshot::Sender<Result<(Checkpoint, SeatEntry), DepartureRefusal>> },
     FinishFitting { ship_id: u64, token: u64, changed: bool, capacitor: Option<f64> },
     ProfileFailed { ship_id: u64, version: u64 },
     CheckpointProgress,
@@ -284,17 +316,13 @@ pub(super) enum Command {
     Smuggling { search: Box<crucysian_storage::customs::CustomsSearch>, found: Vec<crucysian_storage::customs::Smuggled> },
     /// A ship that would not has thrown it overboard.
     Discarded { ship_id: u64 },
-    CriminalTime { ship_id: u64, reply: oneshot::Sender<Option<i64>> },
-    /// Whether the ship is cloaked.
-    Cloaked { ship_id: u64, reply: oneshot::Sender<bool> },
+    CheckDock { ship_id: u64, station: u64, requested_at: i64, reply: oneshot::Sender<Result<Option<std::time::Duration>, DepartureRefusal>> },
     ReadAggression { ship_id: u64, character: u64, reply: oneshot::Sender<Option<Vec<crucysian_storage::aggression::Aggression>>> },
     Npc { ship_id: u64, action: entities::Operation, reply: oneshot::Sender<std::result::Result<String, &'static str>> },
     /// Whether the ship reaches these containers (0 = none).
     Reach { ship_id: u64, containers: [u64; 2], reply: oneshot::Sender<[Reach; 2]> },
-    /// The wrecks among these that storage does not have yet.
-    Unopened { containers: Vec<u64>, reply: oneshot::Sender<Vec<LootedWreck>> },
-    /// Storage has these wrecks now.
-    Opened { wrecks: Vec<SpaceContainer> },
+    /// The worker published an acknowledgement on this pilot's receipt channel.
+    EventCommitted { character: u64 },
     /// What a committed move did to containers here.
     Custody { ship_id: u64, character: u64, changes: Vec<crucysian_storage::item_moves::SpaceCustody> },
     /// Where the ship would jettison a new can, unless the system is full.
@@ -363,6 +391,7 @@ pub(crate) struct SystemConfig {
     pub idle: Duration,
     /// The simulation clock every seat's charges and timers are on.
     pub clock: Arc<SimulationClock>,
+    pub performance: Arc<super::performance::Meter>,
     /// Seeds the system's combat dice.
     pub seed: u64,
     /// Where profile jobs go.
@@ -387,18 +416,17 @@ struct SystemTask {
     debris: HashMap<i64, Debris>,
     mining: mining::Mining,
     belt_rats: belts::BeltRats,
+    encounters: encounters::Encounters,
     /// How many of them are `space_containers` rows, against the system's budget.
     containers: containers::Budget,
     /// Containers being destroyed at their expiry, by ball.
     retirements: HashMap<i64, containers::Retirement>,
     transient_wrecks: BTreeSet<(i64, i64)>,
     pending_losses: HashMap<u64, losses::PendingLoss>,
-    /// Bounties and security losses the writer could not take yet; offered again
-    /// each Evolve.
-    pending_bounties: Vec<crucysian_storage::npc_bounties::BountyKill>,
-    pending_losses_of_security: Vec<crucysian_storage::character_histories::SecurityLoss>,
+    pending_events: writes::PendingEvents,
     checkpoints: checkpoints::Checkpoints,
     clock: Arc<SimulationClock>,
+    performance: Arc<super::performance::Meter>,
     /// Simulation time of the current wake-up.
     now: SimTime100ns,
     profiles: Arc<dyn ProfileSink>,
@@ -437,13 +465,21 @@ pub(super) fn spawn(
     let idle = config.idle;
     let system_id = config.statics.system_id();
     let mut task = SystemTask::new(config)?;
-    tokio::spawn(async move {
+    #[cfg(feature = "day-test")]
+    let executor = super::exercise::executor();
+    #[cfg(not(feature = "day-test"))]
+    let executor = tokio::runtime::Handle::current();
+    executor.spawn(async move {
         // The first Evolve is one period out. Awaiting an interval's immediate
         // first tick instead held the task's first command behind the timer
         // driver, up to a Windows timer quantum (~15.6 ms; measured 9.78 ms).
         let period = Duration::from_secs(1);
+        #[cfg(not(feature = "day-test"))]
         let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        #[cfg(not(feature = "day-test"))]
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+        #[cfg(feature = "day-test")]
+        let mut clock = super::exercise::Frames::new(period);
         let mut empty_since = tokio::time::Instant::now();
         // Nothing is ever due this far out; it stands in while no timer is set.
         let never = || tokio::time::Instant::now() + Duration::from_secs(86_400);
@@ -451,9 +487,16 @@ pub(super) fn spawn(
             let wake = task.next_wake();
             tokio::select! {
                 biased;
-                _ = clock.tick() => {
+                scheduled = clock.tick() => {
+                    let started = tokio::time::Instant::now();
+                    let pilots = task.ships.len();
                     task.tick();
-                    if task.ships.is_empty() && empty_since.elapsed() >= idle
+                    let done = tokio::time::Instant::now();
+                    let elapsed = |a: tokio::time::Instant, b: tokio::time::Instant| {
+                        crucysian_domain::clock::game_elapsed(a.into_std(), b.into_std()).unwrap_or_default()
+                    };
+                    task.performance.tick(system_id, pilots, elapsed(scheduled, started), elapsed(started, done));
+                    if task.can_unload() && elapsed(empty_since, done) >= idle
                         && retire_idle_owner(&systems, system_id, &rx)
                     {
                         break;
@@ -464,16 +507,28 @@ pub(super) fn spawn(
                 }
                 command = rx.recv() => match command {
                     Some(command) => {
+                        #[cfg(feature = "day-test")]
+                        let start = std::time::Instant::now();
+                        #[cfg(feature = "day-test")]
+                        let mut phase = super::exercise::Phases::start();
                         task.handle(command);
+                        #[cfg(feature = "day-test")]
+                        phase.mark(6);
+                        #[cfg(feature = "day-test")]
+                        super::exercise::COMMANDS.sample(start.elapsed());
                         empty_since = tokio::time::Instant::now();
                     }
                     None => break,
                 },
                 // After Evolve at the same instant (`biased`).
                 () = tokio::time::sleep_until(wake.unwrap_or_else(never)), if wake.is_some() => {
+                    #[cfg(feature = "day-test")]
+                    let mut phase = super::exercise::Phases::start();
                     task.advance_clock();
                     task.run_due();
                     task.flush();
+                    #[cfg(feature = "day-test")]
+                    phase.mark(7);
                 }
                 () = std::future::ready(()), if task.pending_npc_spawn() => {
                     task.advance_clock();
@@ -546,6 +601,7 @@ impl SystemTask {
         // Nobody watches the initial placements yet.
         park.take_bubble_transitions();
         let belt_rats = belts::BeltRats::new(&statics);
+        let checkpoints = checkpoints::Checkpoints::new(config.clock.anchor(), statics.system_id());
         let mut task = Self {
             statics,
             park,
@@ -560,15 +616,16 @@ impl SystemTask {
             debris,
             mining: mining::Mining::new(config.rocks, config.ore_generation),
             belt_rats,
+            encounters: encounters::Encounters::default(),
             containers: budget,
             retirements: HashMap::new(),
             transient_wrecks: BTreeSet::new(),
             pending_losses: HashMap::new(),
-            pending_bounties: Vec::new(),
-            pending_losses_of_security: Vec::new(),
-            checkpoints: checkpoints::Checkpoints::new(config.clock.anchor()),
+            pending_events: writes::PendingEvents::new()?,
+            checkpoints,
             now: SimTime100ns(config.clock.anchor()),
             clock: Arc::clone(&config.clock),
+            performance: config.performance,
             profiles: config.profiles,
             attributes_out: BTreeMap::new(),
             damaged: BTreeSet::new(),
@@ -607,8 +664,14 @@ impl SystemTask {
     /// One evolution of the park and everything it means to the pilots: missiles
     /// that ended, bubble changes, locks now out of reach, then the timers due by now.
     fn tick(&mut self) {
+        #[cfg(feature = "day-test")]
+        let mut phase = super::exercise::Phases::start();
+        #[cfg(feature = "day-test")]
+        let mut elapsed = super::exercise::Phases::start();
         self.advance_clock();
         self.park.evolve();
+        #[cfg(feature = "day-test")]
+        phase.mark(0);
         for (&ship_id, ship) in &mut self.ships {
             if ship.warp_issued && self.park.ball(id(ship_id))
                 .is_some_and(|ball| !matches!(ball.mode, crucysian_simulation::destiny::Mode::Warp { .. }))
@@ -620,20 +683,35 @@ impl SystemTask {
         self.missiles_evolved();
         self.refresh_ore();
         self.belt_rats_tick();
+        self.encounter_tick();
         self.expire_dummy_wrecks();
+        #[cfg(feature = "day-test")]
+        phase.mark(1);
         self.route_bubbles(Vec::new());
         self.fields_evolved();
         self.cloaks_evolved();
         self.drop_unreachable_locks();
+        #[cfg(feature = "day-test")]
+        phase.mark(2);
         self.run_due();
+        #[cfg(feature = "day-test")]
+        phase.mark(3);
         self.retry_profiles();
         self.retry_losses();
         self.retry_mining();
-        self.retry_bounties();
-        self.retry_security_losses();
+        self.retry_events();
         self.checkpoint_due();
+        #[cfg(feature = "day-test")]
+        phase.mark(4);
         self.send_pending_states();
         self.flush();
+        #[cfg(feature = "day-test")]
+        {
+            phase.mark(5);
+            if self.ships.is_empty() {
+                elapsed.mark(8);
+            }
+        }
     }
     /// When the earliest timer is due, as the clock's instant.
     fn next_wake(&self) -> Option<tokio::time::Instant> {
@@ -664,6 +742,16 @@ impl SystemTask {
         // What fell due before this command arrived happens first.
         self.run_due();
         match command {
+            Command::Mission { ship, mission, plan, arrival, reply } => {
+                let _ = reply.send(self.visit_encounter(ship, *mission, plan, arrival));
+            }
+            Command::Acceleration{ship,gate,reply}=>{
+                let _=reply.send(self.use_acceleration_gate(ship,gate));
+            }
+            Command::CloseMission{ticket}=>{
+                self.close_encounter(ticket);
+                self.route_bubbles(Vec::new());
+            }
             Command::MiningFinished { job, outcome } => self.mining_finished(job, outcome),
             Command::Salvaged { job, done } => self.salvage_finished(&job, done.map(|done| *done)),
             Command::Enter { ship, through_gate, reply } => {
@@ -760,6 +848,9 @@ impl SystemTask {
             }
             Command::LossSuperseded { job } => self.loss_superseded(job),
             Command::KillRightChanged { change } => self.kill_right_changed(change),
+            Command::Membership { ship, account, previous, revision, guest, reply } => {
+                let _ = reply.send(self.change_membership(ship, account, previous, revision, guest));
+            }
             Command::CaptureCombat { ship_id, reply } => { let _ = reply.send(self.capture_combat(ship_id, true)); }
             Command::PauseFitting { ship_id, reply } => {
                 if let Err(Some(sample)) = reply.send(self.pause_fitting(ship_id)) {
@@ -767,7 +858,7 @@ impl SystemTask {
                 }
             }
             Command::PauseDeparture { ship_id, station, reply } => {
-                if let Err(Some((sample, _))) = reply.send(self.pause_departure(ship_id, station)) {
+                if let Err(Ok((sample, _))) = reply.send(self.pause_departure(ship_id, station)) {
                     self.finish_fitting(ship_id, sample.sequence, false, None);
                 }
             }
@@ -782,8 +873,11 @@ impl SystemTask {
             Command::StandingChanged { character, faction, rating } => self.standing_changed(character, faction, rating),
             Command::Smuggling { search, found } => self.refuse_customs(*search, found),
             Command::Discarded { ship_id } => self.goods_gone(ship_id),
-            Command::CriminalTime { ship_id, reply } => { let _ = reply.send(self.criminal_seconds(ship_id)); }
-            Command::Cloaked { ship_id, reply } => { let _ = reply.send(self.hidden(id(ship_id))); }
+            Command::CheckDock { ship_id, station, requested_at, reply } => {
+                let checked = self.check_dock(ship_id, station)
+                    .map(|()| self.finish_alignment_for_departure(ship_id, requested_at));
+                let _ = reply.send(checked);
+            }
             Command::ReadAggression { ship_id, character, reply } => {
                 let entries = self.ships.get(&ship_id).filter(|ship| ship.slim.character_id == character)
                     .map(|_| self.aggression_for(character));
@@ -791,8 +885,7 @@ impl SystemTask {
             }
             Command::Npc { ship_id, action, reply } => self.submit_npc(ship_id, action, reply),
             Command::Reach { ship_id, containers, reply } => { let _ = reply.send(self.reach(ship_id, containers)); }
-            Command::Unopened { containers, reply } => { let _ = reply.send(self.unopened(&containers)); }
-            Command::Opened { wrecks } => self.opened(&wrecks),
+            Command::EventCommitted { character } => self.event_progress(character),
             Command::Custody { ship_id, character, changes } => self.custody(ship_id, character, &changes),
             Command::JettisonSite { ship_id, reply } => { let _ = reply.send(self.jettison_site(ship_id)); }
             Command::Jettisoned { ship_id, debris } => self.jettisoned(ship_id, *debris),
@@ -919,6 +1012,9 @@ impl SystemTask {
             let damage = seat?.damage_state(self.now);
             return Some(BallView { ball, slim: SlimRef::Dummy(dummy), damage: Some(damage) });
         }
+        if let Some(prop) = self.encounters.scenery.get(&ball_id) {
+            return Some(BallView { ball, slim: SlimRef::Encounter(prop), damage: seat.map(|s| s.damage_state(self.now)) });
+        }
         if let Some(entity) = self.entities.by_ball.get(&ball_id) {
             return Some(BallView { ball, slim: SlimRef::Fixed(&entity.slim), damage: Some(seat?.damage_state(self.now)) });
         }
@@ -944,6 +1040,41 @@ impl SystemTask {
             self.customs_arrival(ship_id, gate);
         }
         self.route_bubbles(extra);
+        Ok(())
+    }
+    /// A remote corporation application can be accepted mid-flight. Keep the
+    /// existing seat and advance the revision used by jump and dock checkpoints.
+    fn change_membership(
+        &mut self, ship: u64, account: u64, previous: u64, revision: u64,
+        guest: crate::docked_services::StationGuest,
+    ) -> Result<()> {
+        let Some(info) = self.ships.get_mut(&ship) else {
+            // A selected pilot may not yet have entered the ballpark.
+            return Ok(());
+        };
+        let ball = id(ship);
+        anyhow::ensure!(
+            matches!(self.combat.seats.get(&ball).map(|s| &s.owner),
+                Some(Owner::Pilot { account: a, character: c }) if *a == account && *c == guest.character_id)
+                && info.slim.character_id == guest.character_id
+                && info.context_revision == previous && revision >= previous,
+            "space membership lease changed"
+        );
+        let changed = (info.slim.corporation_id, info.slim.alliance_id, info.slim.war_faction_id)
+            != (guest.corporation_id, guest.alliance_id, guest.war_faction_id);
+        if changed {
+            self.park.set_affiliation(ball, i32::try_from(guest.corporation_id)?,
+                i32::try_from(guest.alliance_id.unwrap_or(0))?)
+                .map_err(|error| anyhow!("ship {ship} membership: {error}"))?;
+            info.slim.corporation_id = guest.corporation_id;
+            info.slim.alliance_id = guest.alliance_id;
+            info.slim.war_faction_id = guest.war_faction_id;
+        }
+        info.context_revision = revision;
+        if changed {
+            let actions = [Action::ShipSlimChange { slim: info.slim.clone() }];
+            self.broadcast(&self.pilots_seeing(ball), &actions);
+        }
         Ok(())
     }
     fn insert_ship(&mut self, entry: ShipEntry) -> Result<()> {
@@ -1014,12 +1145,41 @@ impl SystemTask {
             self.remove_aggression(ship.slim.character_id);
             self.law_departure(ship.slim.character_id, id(ship_id));
             self.cancel_wave(ship.slim.character_id);
+            self.release_encounters(ship.slim.character_id);
         }
         self.checkpoints.forget(ship_id);
         self.forget_wounds(id(ship_id));
         self.combat.seats.remove(&id(ship_id));
         self.route_bubbles(Vec::new());
         sample
+    }
+    /// The client's tunnel tasklet can be asleep when the first CmdDock or
+    /// CmdStargateJump arrives. Releasing the scene then clears gfx before
+    /// WarpLoop's last display write (00630). Count one poll from the later
+    /// arrival, in simulation time, without blocking the solar owner.
+    fn warp_visual_delay(&self, ship: &Ship, requested_at: i64) -> Option<std::time::Duration> {
+        let finished = ship.warp_finished_at?;
+        let ready_at = finished.max(requested_at).saturating_add(WARP_VISUAL_POLL);
+        if requested_at > finished.saturating_add(WARP_ARRIVAL_WINDOW) || ready_at <= self.now.0 {
+            return None;
+        }
+        self.clock.instant_at(ready_at).map(|at| at.saturating_duration_since(std::time::Instant::now()))
+    }
+    /// Destiny enters Warp mode during alignment. The tunnel tasklet starts
+    /// then, even though the ship can still stop. Once the normal departure
+    /// checks pass, cancel alignment in both parks before releasing the scene.
+    fn finish_alignment_for_departure(&mut self, ship_id: u64, requested_at: i64) -> Option<std::time::Duration> {
+        let ball = id(ship_id);
+        if self.ships.get(&ship_id)?.warp_issued && !self.park.in_warp(ball) {
+            if self.park.ball(ball).is_some_and(|b| matches!(b.mode, crucysian_simulation::destiny::Mode::Warp { .. })) {
+                self.park.stop(ball).ok()?;
+                self.broadcast(&self.pilots_seeing(ball), &[Action::Stop { id: ball }]);
+            }
+            let ship = self.ships.get_mut(&ship_id)?;
+            ship.warp_issued = false;
+            ship.warp_finished_at = Some(self.now.0);
+        }
+        self.warp_visual_delay(self.ships.get(&ship_id)?, requested_at)
     }
     fn begin_jump(&mut self, ship_id: u64, gate: Option<&GateFacts>, requested_at: i64) -> Result<ShipEntry, JumpRefusal> {
         let ball_id = id(ship_id);
@@ -1036,21 +1196,17 @@ impl SystemTask {
         {
             return Err(JumpRefusal::TooFar(surface_distance(ball, gate.position, gate.radius)));
         }
-        // The stock client can send the gate request as soon as its ball leaves
-        // warp, with its tunnel tasklet still asleep (00630). Give that tasklet
-        // a poll from the request, even if this park finished a tick earlier.
-        if let Some(finished) = ship.warp_finished_at
-            && requested_at <= finished.saturating_add(WARP_ARRIVAL_WINDOW)
-            && let ready_at = finished.max(requested_at).saturating_add(WARP_VISUAL_POLL)
-            && ready_at > self.now.0
-            && let Some(at) = self.clock.instant_at(ready_at)
-        {
-            return Err(JumpRefusal::Settling(at.saturating_duration_since(std::time::Instant::now())));
-        }
         if let Some(time) = self.criminal_seconds(ship_id) { return Err(JumpRefusal::Criminal(time)); }
         if self.hidden(ball_id) { return Err(JumpRefusal::Cloaked); }
+        if self.departure_in_progress(ball_id) || self.combat.seats.get(&ball_id).is_none_or(|s| s.dying) {
+            return Err(JumpRefusal::Missing);
+        }
+        if let Some(wait) = self.finish_alignment_for_departure(ship_id, requested_at) {
+            return Err(JumpRefusal::Settling(wait));
+        }
+        let ball = self.park.ball(ball_id).ok_or(JumpRefusal::Missing)?;
+        let ship = self.ships.get(&ship_id).ok_or(JumpRefusal::Missing)?;
         let seat = self.combat.seats.get(&ball_id).ok_or(JumpRefusal::Missing)?;
-        if seat.dying { return Err(JumpRefusal::Missing); }
         let Owner::Pilot { account, .. } = seat.owner else { return Err(JumpRefusal::Missing) };
         let carried = ShipEntry {
             ball: ball.clone(),
@@ -1206,6 +1362,7 @@ impl SystemTask {
     /// A ball's type: a ship's hull, a dummy's, or a static body's (0 if unknown).
     fn ball_type(&self, ball: i64) -> u32 {
         if let Some(rock) = self.mining.rock(ball) { return rock.slim.type_id; }
+        if let Some(prop) = self.encounters.scenery.get(&ball) { return prop.fixed.type_id; }
         if let Some(entity) = self.entities.by_ball.get(&ball) { return entity.slim.type_id; }
         if let Some(ship) = u64::try_from(ball).ok().and_then(|s| self.ships.get(&s)) {
             return ship.slim.type_id;
@@ -1730,7 +1887,7 @@ impl OneShot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::space::wire::tests::{ship_slim, statics};
     use crucysian_protocol::{Graph, NodeId, Value};
@@ -1738,6 +1895,7 @@ mod tests {
     use std::sync::Mutex;
 
     mod effects;
+    pub(in crate::space) mod encounters;
     mod heat;
     mod police;
 
@@ -1825,6 +1983,17 @@ mod tests {
     }
 
     /// The profile jobs a system asked for.
+    use crucysian_storage::space_events::SpaceEvent;
+    type Delivery = ([u8; 16], Arc<SpaceEvent>, oneshot::Sender<EventAck>);
+
+    #[derive(Default)]
+    struct TestDeliveries {
+        refuse_next: bool,
+        hold_all: bool,
+        attempts: Vec<[u8; 16]>,
+        held: Vec<Delivery>,
+    }
+
     #[derive(Default)]
     struct Jobs(
         Mutex<Vec<ProfileJob>>, Mutex<Vec<(crate::space::loss::LossJob, Arc<crucysian_storage::kills::LossReport>)>>, Mutex<Vec<(u64, i64, Option<u64>)>>,
@@ -1835,6 +2004,7 @@ mod tests {
         Mutex<Vec<crucysian_storage::module_repair::ModuleRepair>>,
         Mutex<Vec<crucysian_storage::customs::CustomsSearch>>,
         Mutex<Vec<(crucysian_storage::customs::CustomsSearch, Vec<crucysian_storage::customs::Smuggled>)>>,
+        Mutex<TestDeliveries>,
     );
     impl ProfileSink for Jobs {
         fn search_ship(&self, search: crucysian_storage::customs::CustomsSearch) { self.8.lock().unwrap().push(search); }
@@ -1863,14 +2033,25 @@ mod tests {
         }
         fn scan_cargo(&self, _: u64, _: u64) {}
         fn move_container(&self, _: u64, _: u64, _: Vector) {}
-        fn item_id(&self) -> Option<u64> { Some(crucysian_domain::ids::ITEMS.start as u64 + 77) }
-        fn record_bounty(&self, kill: crucysian_storage::npc_bounties::BountyKill) -> bool {
-            self.3.lock().unwrap().push(kill);
-            true
-        }
-        fn record_security_loss(&self, loss: crucysian_storage::character_histories::SecurityLoss) -> bool {
-            self.4.lock().unwrap().push(loss);
-            true
+        fn persist(&self, operation: [u8; 16], event: Arc<SpaceEvent>, done: oneshot::Sender<EventAck>) {
+            let mut deliveries = self.10.lock().unwrap();
+            deliveries.attempts.push(operation);
+            if std::mem::take(&mut deliveries.refuse_next) { return; }
+            if deliveries.hold_all || matches!(event.as_ref(), SpaceEvent::Wreck(_)) {
+                deliveries.held.push((operation, event, done));
+                return;
+            }
+            match event.as_ref() {
+                SpaceEvent::Bounty(kill) => self.3.lock().unwrap().push(*kill),
+                SpaceEvent::MissionKill(kill) => {
+                    if let Some(bounty) = kill.bounty { self.3.lock().unwrap().push(bounty); }
+                    let _=done.send(EventAck::mission(kill));
+                    return;
+                }
+                SpaceEvent::Standing(loss) => self.4.lock().unwrap().push(*loss),
+                SpaceEvent::Wreck(_) => unreachable!(),
+            }
+            let _ = done.send(EventAck::Recorded);
         }
     }
     fn shot(by: i64) -> kills::Shot { kills::Shot { by, weapon: 2048 } }
@@ -1898,6 +2079,47 @@ mod tests {
     fn system_with_jobs() -> (SystemTask, Arc<Recorder>, Arc<Jobs>) {
         system_with_debris(Vec::new())
     }
+
+    #[test]
+    fn idle_system_retries_refusal_and_failed_or_lost_receipts_in_pilot_order() {
+        use crucysian_storage::npc_bounties::BountyKill;
+        let (mut task, _, jobs) = system_with_jobs();
+        assert!(task.can_unload());
+        *jobs.10.lock().unwrap() = TestDeliveries { refuse_next: true, hold_all: true, ..Default::default() };
+        let kill = BountyKill { character_id: 11, solar_system_id: 7, type_id: 42, amount_minor: 100, now_filetime: 1000 };
+        task.record_event(SpaceEvent::Bounty(kill));
+        task.record_event(SpaceEvent::Bounty(kill));
+        let next = || jobs.10.lock().unwrap().held.pop().unwrap();
+        let first = jobs.10.lock().unwrap().attempts[0];
+        assert!(!task.can_unload());
+        assert!(jobs.10.lock().unwrap().held.is_empty());
+        for _ in 0..2 {
+            task.now.0 += 8 * 10_000_000;
+            task.retry_events();
+            let (operation, event, done) = next();
+            assert_eq!(operation, first);
+            assert!(matches!(event.as_ref(), SpaceEvent::Bounty(k) if *k == kill));
+            task.retry_events(); // A live worker already owns the attempt.
+            assert!(jobs.10.lock().unwrap().held.is_empty());
+            drop(done);
+            task.retry_events();
+            assert!(!task.can_unload());
+        }
+        task.now.0 += 8 * 10_000_000;
+        task.retry_events();
+        let (operation, _, done) = next();
+        assert_eq!(operation, first);
+        assert!(done.send(EventAck::Recorded).is_ok());
+        task.retry_events(); // Even when the command queue could not take the wake.
+        let (second, _, done) = next();
+        assert_ne!(second, first);
+        assert!(!task.can_unload());
+        assert!(done.send(EventAck::Recorded).is_ok());
+        task.event_progress(11);
+        assert!(task.can_unload());
+        assert_eq!(jobs.10.lock().unwrap().attempts, [first, first, first, first, second]);
+    }
+
     /// A system spawned with this debris standing in storage.
     fn system_with_debris(debris: Vec<(Ball, Debris)>) -> (SystemTask, Arc<Recorder>, Arc<Jobs>) {
         let recorder = Arc::new(Recorder::default());
@@ -1916,6 +2138,7 @@ mod tests {
             npc_settings: NpcSettings::new(&crucysian_domain::limits::ServerLimits::default()).unwrap(),
             idle: Duration::from_secs(300),
             clock: Arc::new(SimulationClock::new(1).unwrap()),
+            performance: Arc::default(),
             seed: 1,
             profiles: Arc::clone(&jobs) as Arc<dyn ProfileSink>,
             wars: Arc::default(),
@@ -1953,6 +2176,34 @@ mod tests {
         enter(task, ship, character, position, None);
         task.handle(Command::Observe { character_id: character, ship_id: ship, first_state_at: None });
     }
+    #[test]
+    fn midflight_membership_advances_checkpoints_without_moving_or_replacing_the_ship() {
+        let (mut task, events) = system();
+        pilot(&mut task, 1001, 11, BESIDE_GATE);
+        pilot(&mut task, 1002, 12, [5000., 4000., 0.]);
+        task.route_bubbles(Vec::new());
+        task.send_pending_states();
+        assert!(task.pilots_seeing(1001).contains(&12));
+        events.clear();
+        let before = task.capture_combat(1001, true).unwrap();
+        let guest = crate::docked_services::StationGuest {
+            character_id: 11, corporation_id: 98_000_003,
+            alliance_id: Some(99_000_001), war_faction_id: None,
+        };
+        assert!(task.change_membership(1001, 12, 1, 2, guest).is_err());
+        assert!(task.change_membership(1001, 11, 2, 3, guest).is_err());
+        task.change_membership(1001, 11, 1, 3, guest).unwrap();
+        assert!(task.change_membership(1001, 11, 1, 2, guest).is_err());
+        let after = task.capture_combat(1001, true).unwrap();
+        assert_eq!((before.context, after.context), (1, 3));
+        assert_eq!(before.position, after.position);
+        assert_eq!(task.park.ball(1001).unwrap().corporation, 98_000_003);
+        assert_eq!(task.ships[&1001].slim.alliance_id, Some(99_000_001));
+        for pilot in [11, 12] {
+            assert!(events.take(pilot).contains(&("OnSlimItemChange".to_string(), vec![1001])));
+        }
+    }
+
     fn order(task: &mut SystemTask, ship: u64, order: Order) {
         let (reply, mut done) = oneshot::channel();
         task.handle(Command::Move { ship_id: ship, order, reply });
@@ -1996,7 +2247,7 @@ mod tests {
             loot_rights: Some(vec![Some(11)]), wreck: Some(WreckSlim { launcher_id: Some(1001), empty: true }) };
         let capsule = entry(1004, 11, position);
         let state = ContainerState { kind: crucysian_storage::space_cargo::ContainerKind::Wreck, owner: 11, corporation: 5, abandoned: false, expires: job.at + 1, timer: 0 };
-        let wreck = Debris { slim: wreck, container: Some(state), unopened: None };
+        let wreck = Debris { slim: wreck, container: Some(state) };
         let scene = LossScene { job, debris: debris(kind, wreck, position), capsule: Some(capsule) };
         let visual = task.loss_committed(scene)?.expect("the victim observed its old ship");
         let expected = vec![("AddBalls".to_string(), vec![1003, 1004]),
@@ -2043,7 +2294,7 @@ mod tests {
         use crate::space::{loss::DebrisType, wire::DebrisSlim};
         let slim = DebrisSlim { item_id: item, type_id: 23, owner_id: 11, corporation_id: Some(5), loot_rights: Some(vec![Some(11)]), wreck: None };
         let state = ContainerState { kind: crucysian_storage::space_cargo::ContainerKind::Jetcan, owner: 11, corporation: 5, abandoned: false, expires: i64::MAX, timer: 0 };
-        debris(DebrisType { type_id: 23, radius: 14.0 }, Debris { slim, container: Some(state), unopened: None }, position)
+        debris(DebrisType { type_id: 23, radius: 14.0 }, Debris { slim, container: Some(state) }, position)
     }
 
     /// Design B.6: a jettisoned can reaches its bubble's pilots only, as AddBalls
@@ -2082,7 +2333,7 @@ mod tests {
         let slim = DebrisSlim { item_id: item, type_id: 26468, owner_id: 11, corporation_id: Some(5), loot_rights: Some(vec![Some(11)]),
             wreck: Some(WreckSlim { launcher_id: Some(1), empty: false }) };
         let state = ContainerState { kind: crucysian_storage::space_cargo::ContainerKind::Wreck, owner: 11, corporation: 5, abandoned: false, expires: i64::MAX, timer: 0 };
-        debris(DebrisType { type_id: 26468, radius: 14.0 }, Debris { slim, container: Some(state), unopened: None }, position)
+        debris(DebrisType { type_id: 26468, radius: 14.0 }, Debris { slim, container: Some(state) }, position)
     }
     fn custody(container: u64, kind: crucysian_storage::space_cargo::ContainerKind, emptied: bool, destroyed: bool,
         permit: crucysian_storage::space_cargo::LootPermit) -> crucysian_storage::item_moves::SpaceCustody
@@ -2126,8 +2377,8 @@ mod tests {
     }
 
     /// Design C.4-C.5: abandoning adds None to `lootRights` and tells the bubble;
-    /// the loot-right check then has no theft. A transient NPC wreck is no one's
-    /// to steal from; an unknown container has no exception.
+    /// the loot-right check then has no theft. Empty wreck rights depend on
+    /// who won the kill. An unknown container has no exception.
     #[test]
     fn abandoning_frees_a_container_and_the_loot_right_check_follows_it() {
         let (mut task, recorder, _) = system_with_jobs();
@@ -2138,7 +2389,16 @@ mod tests {
         let transient = crucysian_domain::ids::next_transient_id().unwrap();
         let mut npc_wreck = wreck(transient as u64, position);
         npc_wreck.1.container = None;
+        npc_wreck.1.slim.wreck.as_mut().unwrap().empty = true;
         task.insert_debris(npc_wreck).unwrap();
+        let unowned = crucysian_domain::ids::next_transient_id().unwrap() as u64;
+        let mut stray = wreck(unowned, position);
+        stray.1.container = None;
+        stray.1.slim.wreck.as_mut().unwrap().empty = true;
+        stray.1.slim.owner_id = OWNER_SYSTEM;
+        stray.1.slim.corporation_id = None;
+        stray.1.slim.loot_rights = Some(Vec::new());
+        task.insert_debris(stray).unwrap();
         task.route_bubbles(Vec::new());
         task.send_pending_states();
         recorder.clear();
@@ -2149,7 +2409,9 @@ mod tests {
         };
         assert!(right(&mut task, 11, 2001), "the owner's own");
         assert!(!right(&mut task, 12, 2001), "a stranger's take is a theft");
-        assert!(right(&mut task, 12, transient as u64));
+        assert!(right(&mut task, 11, transient as u64), "the killer keeps rights to an empty wreck");
+        assert!(!right(&mut task, 12, transient as u64), "a stranger cannot tractor the killer's wreck");
+        assert!(right(&mut task, 12, unowned), "no pilot won this wreck");
         assert!(!right(&mut task, 12, 9_999));
         task.handle(Command::Abandoned { containers: vec![2001] });
         assert_eq!(recorder.take(12), vec![("OnSlimItemChange".to_string(), vec![2001])]);
@@ -2395,6 +2657,50 @@ mod tests {
     }
 
     #[test]
+    fn docking_rechecks_the_live_park_and_releases_an_abandoned_capture() {
+        let (mut task, _) = system();
+        let station = task.statics.stations.values().next().unwrap().row.clone();
+        let mut close = station.position;
+        close[1] += station.radius + 600.;
+        pilot(&mut task, 1001, 1, close);
+        let (reply, mut done) = oneshot::channel();
+        let requested_at = task.now.0;
+        task.handle(Command::CheckDock { ship_id: 1001, station: station.id, requested_at, reply });
+        assert_eq!(done.try_recv().unwrap(), Ok(None));
+        task.ships.get_mut(&1001).unwrap().warp_finished_at = Some(requested_at - WARP_VISUAL_POLL - 10_000);
+        let (reply, mut done) = oneshot::channel();
+        task.handle(Command::CheckDock { ship_id: 1001, station: station.id, requested_at, reply });
+        assert!(matches!(done.try_recv().unwrap(), Ok(Some(_))));
+        task.now = SimTime100ns(requested_at + WARP_VISUAL_POLL);
+        assert!(task.warp_visual_delay(&task.ships[&1001], requested_at).is_none());
+        assert!(task.warp_visual_delay(&task.ships[&1001], requested_at + WARP_ARRIVAL_WINDOW).is_none());
+        // A different owner command can arrive between preview and capture.
+        let fitting = task.pause_fitting(1001).unwrap();
+        assert!(matches!(
+            task.pause_departure(1001, Some(station.id)), Err(DepartureRefusal::Busy)
+        ));
+        task.finish_fitting(1001, fitting.sequence, false, None);
+        let (reply, gone) = oneshot::channel();
+        drop(gone);
+        task.handle(Command::PauseDeparture { ship_id: 1001, station: Some(station.id), reply });
+        assert!(task.ships[&1001].fitting.is_none());
+        assert_eq!(task.check_dock(1001, station.id), Ok(()));
+        let away = near_gate(&task, BESIDE_GATE);
+        pilot(&mut task, 1002, 2, away);
+        assert!(matches!(task.check_dock(1002, station.id), Err(DepartureRefusal::TooFar(_))));
+        order(&mut task, 1002, Order::WarpTo { to: Place::Ball(station.id as i64), range: 0.0 });
+        for _ in 0..30 {
+            if task.park.in_warp(1002) { break; }
+            task.tick();
+        }
+        assert_eq!(task.check_dock(1002, station.id), Err(DepartureRefusal::InWarp));
+        assert!(matches!(
+            task.pause_departure(1002, Some(station.id)), Err(DepartureRefusal::InWarp)
+        ));
+        assert!(task.ships[&1002].fitting.is_none());
+    }
+
+    #[test]
     fn a_jump_needs_reach_and_no_warp_and_freezes_orders_until_cancelled() {
         let (mut task, sent) = system();
         let (a, b, c) = (near_gate(&task, BESIDE_GATE), near_gate(&task, [6_000.0, 0.0, 0.0]), near_gate(&task, [0.0, -3.0e9, 0.0]));
@@ -2444,6 +2750,25 @@ mod tests {
         let there = carried.arrived_at([1.0, 2.0, 3.0]);
         assert_eq!((there.ball.position, there.ball.velocity, there.ball.mass), ([1.0, 2.0, 3.0], [0.0; 3], 1_200_000.0));
         assert!(matches!(there.ball.mode, crucysian_simulation::destiny::Mode::Stop));
+    }
+
+    #[test]
+    fn gm_transfer_while_aligning_stops_the_tunnel_before_changing_systems() {
+        let (mut task, sent) = system();
+        let position = near_gate(&task, BESIDE_GATE);
+        pilot(&mut task, 1001, 11, position);
+        task.send_pending_states();
+        order(&mut task, 1001, Order::WarpTo { to: Place::Ball(BELT), range: 0.0 });
+        assert!(task.ships[&1001].warp_issued && !task.park.in_warp(1001));
+        sent.clear();
+        let requested = task.now.0;
+        assert!(matches!(task.begin_jump(1001, None, requested), Err(JumpRefusal::Settling(_))));
+        assert!(names(&sent.take(11)).contains(&"Stop"));
+        assert!(!task.ships[&1001].jumping);
+        assert!(!task.ships[&1001].warp_issued);
+        assert!(matches!(task.park.ball(1001).unwrap().mode, crucysian_simulation::destiny::Mode::Stop));
+        task.now = SimTime100ns(requested + WARP_VISUAL_POLL);
+        assert!(task.begin_jump(1001, None, requested).is_ok());
     }
 
     #[test]
@@ -2625,10 +2950,28 @@ mod tests {
             id: type_id, group: if sentry { 99 } else { 301 }, name: "NPC fixture".into(), owner: Some(1_000_125),
             pirate: false, faction: None, tier: 0, asteroid: false, radius: 40.0, mass: 100_000.0,
             agility: 1.0, speed: 500.0, cruise: 1.0, chase: 0.0, orbit: 5_000.0, acquire: 50_000.0, profile,
-            wreck: super::super::loss::DebrisType { type_id: 26468, radius: 10.0 }, sentry,
+            wreck: super::super::loss::DebrisType { type_id: 26468, radius: 10.0 }, stationary: sentry,
             chances: BTreeMap::new(), loot: Default::default(),
             bounty_minor: 1_100_000, scan_chance: 0.0, detection: 0.0, faction_loss: 0.0,
         })
+    }
+
+    #[test]
+    fn an_empty_pirate_wreck_keeps_the_killers_loot_rights_and_tractor_access() {
+        let (mut task, _) = system();
+        let at = near_gate(&task, BESIDE_GATE);
+        pilot(&mut task, 1001, 11, at);
+        let corporation = task.ships[&1001].slim.corporation_id;
+        let pirate = fixture_entity(24225, false);
+        task.npc_wreck(2001, at, &pirate, 1_000_135, losses::Cause::Combat(1001));
+        let (&ball, wreck) = task.debris.iter().next().unwrap();
+        assert!(wreck.container.is_none());
+        assert!(wreck.slim.wreck.as_ref().unwrap().empty);
+        assert_eq!(wreck.slim.owner_id, 11);
+        assert_eq!(wreck.slim.corporation_id, Some(corporation));
+        assert_eq!(wreck.slim.loot_rights, Some(crate::space::loss::loot_rights(11, Some(corporation), false)));
+        assert!(task.loot_right(11, corporation, ball as u64));
+        assert!(!task.loot_right(12, 98_000_003, ball as u64));
     }
 
     #[test]
@@ -2650,8 +2993,10 @@ mod tests {
     }
 
     #[test]
-    fn a_killed_rats_loot_is_its_killers_until_the_wreck_is_first_opened() -> Result<()> {
-        let (mut task, recorder, _) = system_with_jobs();
+    fn a_killed_rats_loot_is_published_only_after_commit_and_needs_no_first_open_write() -> Result<()> {
+        use crate::space::loss::{DebrisType, debris_slim};
+        use crucysian_storage::{combat::LossDebris, space_cargo::{ContainerKind, SpaceContainer}};
+        let (mut task, recorder, jobs) = system_with_jobs();
         let at = near_gate(&task, BESIDE_GATE);
         pilot(&mut task, 1001, 11, at);
         let ty = |task: &mut SystemTask| {
@@ -2665,25 +3010,33 @@ mod tests {
         task.apply_combat_damage(other, [1.0e9; 4], shot(other))?;
         task.flush();
         let wreck = crucysian_domain::ids::ITEMS.start as u64 + 77;
+        assert_eq!(task.debris.len(), 1, "only the transient empty wreck");
+        task.retry_events();
+        let (_, event, done) = jobs.10.lock().unwrap().held.pop().unwrap();
+        let SpaceEvent::Wreck(input) = event.as_ref() else { panic!() };
+        assert_eq!(input.loot, [(215, 40)]);
+        assert_eq!(input.expires_sim - input.created_sim, 7_200 * 10_000_000);
+        let container = SpaceContainer {
+            item_id: wreck, type_id: input.type_id, kind: ContainerKind::Wreck, owner: input.owner,
+            owner_corporation: input.owner_corporation, launcher: input.launcher, abandoned: false,
+            emptied: false, created_sim: input.created_sim, expires_sim: input.expires_sim,
+        };
+        let slim = debris_slim(&LossDebris { container, empty: false });
+        let state = Debris { slim, container: Some(ContainerState::standing(&container)) };
+        let standing = debris(DebrisType { type_id: input.type_id, radius: 14.0 }, state, input.position);
+        assert!(done.send(EventAck::Wreck(Box::new(standing))).is_ok());
+        task.handle(Command::EventCommitted { character: 11 });
         assert_eq!(task.debris.len(), 2);
         let slim = &task.debris[&id(wreck)].slim;
         assert_eq!((slim.owner_id, slim.wreck.as_ref().unwrap().empty), (11, false));
-        assert_eq!(task.reach(1001, [wreck, 0])[0], containers::Reach::Unopened);
         assert!(task.loot_right(11, 5, wreck) && !task.loot_right(12, 6, wreck));
-
-        let ask = |task: &mut SystemTask| {
-            let (reply, mut done) = oneshot::channel();
-            task.handle(Command::Unopened { containers: vec![wreck], reply });
-            done.try_recv().unwrap()
-        };
-        let [LootedWreck { container, loot, .. }] = ask(&mut task).try_into().unwrap();
-        assert_eq!(loot, [(215, 40)]);
         recorder.clear();
-        task.handle(Command::Opened { wrecks: vec![container] });
-        assert_eq!(task.reach(1001, [wreck, 0])[0], containers::Reach::InRange);
-        assert!(ask(&mut task).is_empty());
+        for _ in 0..2 {
+            assert_eq!(task.reach(1001, [wreck, 0])[0], containers::Reach::InRange);
+        }
+        assert!(jobs.10.lock().unwrap().held.is_empty());
         assert!(recorder.take(11).is_empty(), "opening a wreck changes nothing a pilot sees");
-        // Storage retires it now; the empty one leaves by itself.
+        // Storage retires it now. The empty one leaves by itself.
         task.now.0 = container.expires_sim;
         task.expire_dummy_wrecks();
         assert_eq!(task.debris.keys().copied().collect::<Vec<_>>(), [id(wreck)]);
@@ -2783,12 +3136,12 @@ mod tests {
         let notices = sent.take(1);
         assert!(names(&notices).contains(&"OnDamageMessage"));
         assert!(notices.iter().any(|(name, ids)| name == "OnSpecialFX" && ids == &[first[0], 1001]));
-        task.begin_loss(first[0], false);
+        task.begin_loss(first[0], losses::Cause::Other);
         task.flush();
         after(&mut task, Duration::from_secs(11));
         task.flush();
         assert_eq!(task.entities.by_ball.len(), 1);
-        task.begin_loss(first[1], false);
+        task.begin_loss(first[1], losses::Cause::Other);
         task.flush();
         after(&mut task, Duration::from_secs(10));
         task.flush();
@@ -2857,7 +3210,7 @@ mod tests {
         task.flush();
         assert_eq!(task.entities.by_ball.len(), squad);
         assert_eq!(task.concord_target(1), Some(1001));
-        task.begin_loss(1001, false);
+        task.begin_loss(1001, losses::Cause::Other);
         assert_eq!(task.concord_target(1), None);
         after(&mut task, Duration::from_secs(8));
         assert_eq!(task.entities.by_ball.len(), squad, "no squad follows a dead criminal");
@@ -3098,7 +3451,7 @@ mod tests {
             // Another cycle renews the jam's timer; the icon is already there.
             after(&mut task, Duration::from_secs(5));
             assert_eq!(warfare(sent.take(1)), started[1..]);
-            task.remove_entity(npc, false);
+            task.remove_entity(npc, None);
             let ended: Vec<String> = started.iter().map(|name| name.replace("Start", "End")).collect();
             assert_eq!(warfare(sent.take(1)), ended);
         }

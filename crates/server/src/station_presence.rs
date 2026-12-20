@@ -123,12 +123,17 @@ impl StationLifecycle {
                             })?;
                         (fresh, Some(Arc::new(guard)))
                     };
+                    // A remote acceptance can commit just before disconnect. Release
+                    // the exact closing lease under the current publication fence.
+                    // An arrival always requires the current selected context.
                     ensure!(
-                        crate::inventory_service::same_inventory_context(&profile, &fresh),
+                        crate::inventory_service::same_inventory_context(&profile, &fresh)
+                            || (!entering && crate::character_control::membership_successor(&profile, &fresh)),
                         "station subject changed"
                     );
+                    let fresh = Arc::new(fresh);
                     let membership = storage
-                        .station_presence_memberships(vec![Arc::new(fresh)])?
+                        .station_presence_memberships(vec![Arc::clone(&fresh)])?
                         .into_iter()
                         .next()
                         .ok_or_else(|| anyhow::anyhow!("station membership unavailable"))?;
@@ -163,7 +168,7 @@ impl StationLifecycle {
                     if !entering && profile.is_in_space() && let Some(space) = &space {
                         worker_handle.release_space_departure_fence(&profile)?;
                         drop(guard.take());
-                        if let Err(error) = space.pilot_left_blocking(&profile) {
+                        if let Err(error) = space.pilot_left_blocking(&profile, &fresh) {
                             eprintln!("space: {} logoff not settled: {error:#}", profile.character_id);
                         }
                     }
@@ -316,6 +321,21 @@ impl Drop for PreparedStationGuests {
     }
 }
 
+/// A pilot changed between the relocation preview and the membership read.
+/// This is detected before any reservations or writes for the move.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct StaleMovingGuest(crucysian_storage::Error);
+
+pub(crate) fn moving_guest_error(error: crucysian_storage::Error) -> anyhow::Error {
+    match error {
+        crucysian_storage::Error::Conflict("station presence snapshot changed") => {
+            StaleMovingGuest(error).into()
+        }
+        other => other.into(),
+    }
+}
+
 /// Prepare bounded station notifications without holding registry, hub, or
 /// SQLite locks across waits. The gate must remain live through commit.
 pub(crate) fn prepare_relocation_guests(
@@ -341,9 +361,12 @@ pub(crate) fn prepare_relocation_guests(
             && crate::inventory_service::same_inventory_context(&selected[0].profile, moving),
         "moving station selection changed"
     );
-    let moving_now = storage.character_state_snapshot(moving.account_id, moving.character_id)?;
-    ensure!(moving_now == *moving, "moving station facts changed");
-    let memberships = storage.station_presence_memberships(vec![Arc::new(moving_now)])?;
+    // The membership query already checks the full snapshot in its read
+    // transaction. Compare directly with the preview, with no intervening
+    // read that can race a skill update or a market settlement.
+    let memberships = storage
+        .station_presence_memberships(vec![Arc::new(moving.clone())])
+        .map_err(moving_guest_error)?;
     let membership = memberships
         .into_iter()
         .next()
@@ -375,10 +398,13 @@ pub(crate) fn prepare_relocation_guests(
         );
         let (fresh, guard) = storage
             .reserve_character_publication(peer.profile.account_id, peer.profile.character_id)?;
-        ensure!(
-            crate::inventory_service::same_inventory_context(&peer.profile, &fresh),
-            "station observer changed"
-        );
+        if !crate::inventory_service::same_inventory_context(&peer.profile, &fresh) {
+            // The observer cannot advance its selected lease while we own
+            // this gate. Yield before committing or delivering anything.
+            return Err(StaleMovingGuest(crucysian_storage::Error::Conflict(
+                "station observer changed",
+            )).into());
+        }
         let identity = OutboundIdentity {
             session_id: peer.session_id,
             client_id: peer.client_id,
@@ -881,7 +907,25 @@ mod tests {
             matches!(&graph.nodes[broadcast_id],Value::Bytes(name) if name==b"OnCharNowInStation")
         );
         arrival.written();
+        // A different pilot holds this station's gate while the application is
+        // accepted. The observer must be able to retry, or safely disconnect
+        // before adopting that durable revision.
+        let (moving, gate) = first.handle().begin_docked_relocation(&a, None)?;
+        assert!(second.handle().begin_ship_switch(&b).err().unwrap().is::<StationPresenceBusy>());
+        drop(gate);
+        drop(moving);
+        drop(second.handle().begin_ship_switch(&b)?);
         fixture.storage.flush()?;
+        assert_eq!(fixture.storage.execute_on_writer(
+            "UPDATE character_runtime SET context_revision=context_revision+1, data_revision=data_revision+1 WHERE character_id=?1",
+            vec![i64::try_from(b.character_id)?],
+        )?, 1);
+        let fresh = fixture.storage.character_state_snapshot(fixture.account, b.character_id)?;
+        assert!(crate::character_control::membership_successor(&b, &fresh));
+        let mut moved = fresh.clone();
+        moved.ship_item_id += 1;
+        assert!(!crate::character_control::membership_successor(&b, &moved));
+        assert!(!crate::character_control::membership_successor(&fresh, &b));
         let (_, held_publication) = fixture
             .storage
             .reserve_character_selection_publication(fixture.account, b.character_id)?;
@@ -906,6 +950,9 @@ mod tests {
             matches!(&graph.nodes[broadcast_id],Value::Bytes(name) if name==b"OnCharNoLongerInStation")
         );
         departure.written();
+        let (survivors, read) = registry.reserve_station_guest_read(&fixture.storage, &request)?;
+        assert_eq!(survivors.len(), 1);
+        drop(read);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while registry
             .selected_character_ids(&fixture.storage)?

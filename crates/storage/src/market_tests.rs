@@ -11,12 +11,14 @@ pub(crate) const NOW: u64 = 133_000_000_000_000_000;
 
 pub(crate) fn rich(pilot: &Pilot, isk: i64) -> Result<()> {
     let character = pilot.character as i64;
+    // Bring each test trader up to the requested total including the school grant.
+    let amount_minor = isk * 100 - pilot.db.wallet_balance(pilot.character)?;
     pilot.db.call(move |db| {
         let tx = db.transaction()?;
         let from = treasury_party(&tx, ids::NPC_MARKET_TREASURY, OWNER)?;
         let to = character_party(&tx, character)?;
         ledger_move(&tx, from, to, LedgerEntry {
-            ref_type: 3, amount_minor: isk * 100, reference: None, reason: None, actor: character, now: 1,
+            ref_type: 3, amount_minor, reference: None, reason: None, actor: character, now: 1,
         })?;
         tx.commit()?;
         Ok(())
@@ -58,9 +60,12 @@ fn order(side: Side, quantity: u32, price: i64, duration: u32) -> NewOrder {
     NewOrder { station: STATION, type_id: TYPE, quantity, price_minor: price * 100, side, min_volume: 1, duration }
 }
 fn place(pilot: &Pilot, order: NewOrder) -> Result<Traded> {
+    place_at(pilot, order, NOW)
+}
+fn place_at(pilot: &Pilot, order: NewOrder, at: u64) -> Result<Traded> {
     let receipt = pilot
         .db
-        .place_market_order(trader(pilot), order, |traded| {
+        .place_market_order(Trader { at, ..trader(pilot) }, order, |traded| {
             Ok(Traded {
                 type_id: traded.type_id,
                 quote_changed: traded.quote_changed,
@@ -98,9 +103,8 @@ fn held(pilot: &Pilot) -> Result<i64> {
         (owner, TYPE), |r| r.get(0))?))
 }
 /// The order was placed ten minutes before now.
-fn age(pilot: &Pilot) -> Result<Trader> {
-    let now = crucysian_domain::clock::filetime_now().map_err(|_| Error::Invalid("clock"))?;
-    Ok(Trader { at: now + 600 * crucysian_domain::clock::FILETIME_SECOND, ..trader(pilot) })
+fn age(pilot: &Pilot) -> Trader {
+    Trader { at: NOW + 600 * clock::FILETIME_SECOND, ..trader(pilot) }
 }
 
 #[test]
@@ -139,10 +143,10 @@ fn a_standing_bid_keeps_escrow_and_takes_goods_within_its_range() -> Result<()> 
     // Cancelling gives back exactly what is still put aside.
     let before = balance(&buyer)?;
     assert!(matches!(
-        buyer.db.cancel_market_order(Trader { at: crucysian_domain::clock::filetime_now().unwrap(), ..trader(&buyer) }, id, |_| Ok(())),
+        buyer.db.cancel_market_order(trader(&buyer), id, |_| Ok(())),
         Err(Error::Invalid(_))
     ), "too new");
-    buyer.db.cancel_market_order(age(&buyer)?, id, |_| Ok(()))?;
+    buyer.db.cancel_market_order(age(&buyer), id, |_| Ok(()))?;
     assert_eq!((balance(&buyer)?, standing(&buyer)?.4.as_str()), (before + 3_500.0, "cancelled"));
     Ok(())
 }
@@ -155,12 +159,12 @@ fn a_changed_price_settles_the_difference_and_meets_the_book_again() -> Result<(
     place(&buyer, order(Side::Buy { range: RANGE_REGION }, 4, 50, 7))?;
     let (bid, ..) = standing(&buyer)?;
     let before = balance(&buyer)?;
-    buyer.db.modify_market_order(age(&buyer)?, bid, 70_00, |_| Ok(()))?;
+    buyer.db.modify_market_order(age(&buyer), bid, 70_00, |_| Ok(()))?;
     // It bought at the ask's 60: 240 in all, 200 already aside, and the 100 ISK fee.
     assert_eq!((held(&buyer)?, balance(&buyer)?), (4, before - 40.0 - 100.0));
     assert_eq!(standing(&buyer)?.4, "fulfilled");
     // No one else may change an order.
-    assert!(matches!(buyer.db.cancel_market_order(age(&buyer)?, bid - 1, |_| Ok(())), Err(Error::NotFound)));
+    assert!(matches!(buyer.db.cancel_market_order(age(&buyer), bid - 1, |_| Ok(())), Err(Error::NotFound)));
     Ok(())
 }
 
@@ -181,15 +185,36 @@ fn an_expired_order_returns_its_goods() -> Result<()> {
     let (seller, _) = market()?;
     let stack = seller.grant(1, AMMO, 10, false)?;
     place(&seller, order(Side::Sell { item: stack }, 10, 60, 1))?;
-    assert!(seller.db.expired_market_orders()?.is_empty());
-    seller.db.call(|db| {
-        db.execute("UPDATE market_orders SET issued_at='2020-01-01T00:00:00Z'", [])?;
-        Ok(())
-    })?;
-    let [expired] = seller.db.expired_market_orders()?[..] else { panic!("one expired order") };
-    let traded = seller.db.expire_market_order(expired, NOW)?.expect("still open");
+    let due = NOW + clock::FILETIME_DAY;
+    let just_before = due - clock::FILETIME_SECOND;
+    assert!(seller.db.expired_market_orders_at(just_before)?.is_empty());
+    let [expired] = seller.db.expired_market_orders_at(due)?[..] else { panic!("one expired order") };
+    assert!(seller.db.expire_market_order(expired, just_before)?.is_none());
+    let traded = seller.db.expire_market_order(expired, due)?.expect("still open");
     assert_eq!((traded.pilots[0].moves.created.len(), held(&seller)?), (1, 10));
-    assert!(seller.db.expire_market_order(expired, NOW)?.is_none());
+    assert!(seller.db.expire_market_order(expired, due)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn history_and_order_book_use_the_same_instant_as_the_wallet() -> Result<()> {
+    let (seller, buyer) = market()?;
+    let stack = seller.grant(1, AMMO, 10, false)?;
+    let start = NOW + 1_234_567;
+    let end = start + clock::FILETIME_DAY - clock::FILETIME_SECOND;
+    place_at(&seller, order(Side::Sell { item: stack }, 10, 60, 1), start)?;
+    place_at(&buyer, order(Side::Buy { range: RANGE_STATION }, 10, 60, 0), end)?;
+    let (issued, changed, day, at): (String, String, String, u64) = seller.db.read(|db| {
+        Ok(db.query_row(
+            "SELECT issued_at,last_state_change_at,day,occurred_filetime
+             FROM market_orders, price_history, market_transactions LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
+    })?;
+    assert_eq!(issued, "2022-06-18T04:26:40.1234567Z");
+    assert_eq!(changed, "2022-06-19T04:26:39.1234567Z");
+    assert_eq!(day, "2022-06-19");
+    assert_eq!(at, end);
     Ok(())
 }
 
@@ -200,7 +225,9 @@ fn the_seeded_book_still_sells_and_buys() -> Result<()> {
     seller.db.call(move |db| {
         db.execute_batch(&format!(
             "INSERT INTO seed_stock VALUES({STATION},{SYSTEM},8,{region},{TYPE},10.0,5000,5000,1,'');
-             INSERT INTO seed_buy_orders VALUES({STATION},{SYSTEM},8,{region},{TYPE},8.0,5000,5000,1,'');"
+             INSERT INTO seed_buy_orders VALUES({STATION},{SYSTEM},8,{region},{TYPE},8.0,5000,5000,1,'');
+             INSERT INTO seed_stock VALUES({OTHER_STATION},{NEXT_SYSTEM},8,{region},{TYPE},5.0,5000,5000,1,'');
+             INSERT INTO seed_buy_orders VALUES({OTHER_STATION},{NEXT_SYSTEM},8,{region},{TYPE},9.0,5000,5000,1,'');"
         ))?;
         Ok(())
     })?;
@@ -212,8 +239,33 @@ fn the_seeded_book_still_sells_and_buys() -> Result<()> {
     })?;
     place(&seller, order(Side::Sell { item: stack as u64 }, 100, 8, 0))?;
     assert_eq!((held(&seller)?, balance(&seller)?), (0, 999_000.0 + 800.0 - 8.0));
-    // Nothing is left to sell, and nothing stands at this price.
+    // Only the other station has the cheaper ask. A regional purchase
+    // delivers to that station and the local quote cannot take it.
     assert!(matches!(place(&seller, order(Side::Buy { range: RANGE_STATION }, 1, 9, 0)), Err(Error::Conflict(_))));
+    place(&seller, order(Side::Buy { range: RANGE_REGION }, 1, 9, 0))?;
+    assert_eq!(balance(&seller)?, 999_000.0 + 800.0 - 8.0 - 5.0);
+    let station: u64 = seller.db.read(move |db| {
+        Ok(db.query_row("SELECT location_id FROM items WHERE owner_id=?1 AND type_id=?2", (character, TYPE), |r| r.get(0))?)
+    })?;
+    assert_eq!(station, OTHER_STATION);
+    Ok(())
+}
+
+#[test]
+fn a_remote_player_bid_can_still_collect_a_local_sale() -> Result<()> {
+    let (seller, buyer) = market()?;
+    let stack = seller.grant(1, AMMO, 4, false)?;
+    place(&buyer, order(Side::Buy { range: 1 }, 4, 50, 7))?;
+    // Simulate a standing bid one jump away. Its owner collects at the
+    // seller's station even though seeded bids only collect locally.
+    buyer.db.call(|db| {
+        db.execute("UPDATE market_orders SET station_id=?1,solar_system_id=?2", (OTHER_STATION, NEXT_SYSTEM))?;
+        Ok(())
+    })?;
+    place(&seller, order(Side::Sell { item: stack }, 4, 48, 0))?;
+    assert_eq!((held(&buyer)?, held(&seller)?), (4, 0));
+    assert_eq!(standing(&seller)?.4, "fulfilled");
+    assert_eq!(balance(&seller)?, 1_000_198.0);
     Ok(())
 }
 
@@ -232,19 +284,13 @@ fn expiry_candidates_cannot_fill_and_a_refresh_invalidates_the_sweep() -> Result
             (&seller, ask, &buyer, bid)
         };
         place(owner, order(side, 10, 60, 1))?;
-        owner.db.call(|db| {
-            db.execute(
-                "UPDATE market_orders SET issued_at='2020-01-01T00:00:00Z'",
-                [],
-            )?;
-            Ok(())
-        })?;
-        let [due] = owner.db.expired_market_orders()?[..] else {
+        let edge = NOW + clock::FILETIME_DAY;
+        let [due] = owner.db.expired_market_orders_at(edge)?[..] else {
             panic!("expected one due order")
         };
         let wallets = (balance(&buyer)?, balance(&seller)?);
         assert!(matches!(
-            place(taker, order(opposite, 10, 60, 0)),
+            place_at(taker, order(opposite, 10, 60, 0), edge),
             Err(Error::Conflict(_))
         ));
         assert_eq!((balance(&buyer)?, balance(&seller)?), wallets);
@@ -252,8 +298,9 @@ fn expiry_candidates_cannot_fill_and_a_refresh_invalidates_the_sweep() -> Result
         // An edit queued between the sweep's read and its write restarts the order's term.
         owner
             .db
-            .modify_market_order(age(owner)?, due, 70_00, |_| Ok(()))?;
-        assert!(owner.db.expire_market_order(due, NOW)?.is_none());
+            .modify_market_order(Trader { at: edge, ..trader(owner) }, due, 70_00, |_| Ok(()))?;
+        assert!(owner.db.expire_market_order(due, edge)?.is_none());
+        assert!(owner.db.expired_market_orders_at(edge)?.is_empty());
         assert_eq!(standing(owner)?.4, "open");
     }
     Ok(())

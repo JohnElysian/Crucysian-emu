@@ -67,7 +67,18 @@ fn real() -> Result<&'static Real> {
 fn npc_catalog_and_harmless_snowballs_use_real_crucible_data() -> Result<()> {
     let real = real()?;
     let deps = real.dogma.dependencies();
-    crate::space::verify_npc_catalog(&real._storage, &deps.catalogs)?;
+    let pack=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../private/catalogs/dungeons-360229-v2.json");
+    let catalog=crate::missions::catalog::Catalog::load(&pack,&real._storage)?;
+    crate::space::verify_npc_catalog(&real._storage, &deps.catalogs, &catalog)?;
+    let agent=crucysian_storage::missions::Agent{id:3012040,corporation:1000035,faction:Some(500001),station:60003895,system:30001405,level:1,distribution:false};
+    assert_eq!(catalog.offer(agent,1,None)?.mission,1182);
+    assert_eq!(catalog.offer(crucysian_storage::missions::Agent{level:4,..agent},1,None)?.mission,3044);
+    let mut agents = crate::agent_service::AgentCatalog::prepare(Arc::clone(&deps.baseline))?;
+    crate::agent_location_catalog::install_period_agent_locations(
+        &deps.baseline, &mut agents, &pack.with_file_name("agent-locations.json"),
+        crate::agent_location_catalog::PeriodAgentLocationPolicy::ReviewedCrucibleAgentLocationsV1,
+    )?;
+    crate::missions::verify_distribution(&real._storage, &catalog, &agents)?;
     let mut stage = Stage::hull(real, RIFTER);
     let launcher = stage.module(19660, HIGH, true);
     stage.charge(30221, HIGH, 1, false);
@@ -603,7 +614,7 @@ fn the_real_pilots_hangar_ships_project_their_boarding_reply() -> Result<()> {
 fn gm_kit_planning_timing() -> Result<()> {
     let real = real()?;
     let deps = real.dogma.dependencies();
-    for spec in [&super::gm::RAVEN, &super::gm::RAVEN_TORPEDO, &super::gm::APOCALYPSE, &super::gm::SNOWBALLS] {
+    for spec in [&super::gm::CARACAL, &super::gm::CARACAL_NAVY, &super::gm::RAVEN_NAVY, &super::gm::RAVEN, &super::gm::RAVEN_TORPEDO, &super::gm::APOCALYPSE, &super::gm::SNOWBALLS] {
         let mut times = Vec::new();
         let (mut fitted, mut report) = (0, String::new());
         let at_sim = deps.clock.now()?;
@@ -614,6 +625,11 @@ fn gm_kit_planning_timing() -> Result<()> {
             times.push(start.elapsed().as_secs_f64() * 1e3);
             fitted = kit.fitting.fits.len() + kit.fitting.online.len();
             report = kit.report.text(spec);
+            if matches!(spec.hull, 17634 | 17636) {
+                assert_eq!(kit.fitting.fits.len(), spec.candidates.len(), "{report}");
+                assert_eq!(kit.fitting.online.len(), spec.candidates.len() - 3, "{report}");
+                assert_eq!(kit.fitting.loads.len(), if spec.hull == 17634 { 6 } else { 7 }, "{report}");
+            }
             let cargo = &kit.fitting.cargo;
             assert_eq!(cargo.len(), spec.ammo.len(), "{} carries every ammo type: {report}", spec.command);
             for type_id in spec.ammo {
@@ -651,7 +667,7 @@ fn every_gm_kit_type_compiles() -> Result<()> {
     assert!(facts.required_skills.contains(&unavailable_skill));
     assert!(real.dogma.requirements().direct(dagger)?.contains(&(unavailable_skill, 1)));
     let mut failures = Vec::new();
-    for spec in [&super::gm::RAVEN, &super::gm::RAVEN_TORPEDO, &super::gm::APOCALYPSE, &super::gm::SNOWBALLS] {
+    for spec in [&super::gm::CARACAL, &super::gm::CARACAL_NAVY, &super::gm::RAVEN_NAVY, &super::gm::RAVEN, &super::gm::RAVEN_TORPEDO, &super::gm::APOCALYPSE, &super::gm::SNOWBALLS] {
         for type_id in spec.candidates.iter().flat_map(|c| std::iter::once(c.module).chain(c.charge)).chain(spec.ammo.iter().copied()) {
             if let Err(error) = catalogs.compile_type(type_id) {
                 failures.push(format!("{} {type_id}: {error:#}", spec.command));

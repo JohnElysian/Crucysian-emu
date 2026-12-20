@@ -3,12 +3,14 @@
 //! of WAL snapshots, so a read never waits for a write and a write never waits for one.
 //! The schema stores only explicitly supplied data and does not define game rules.
 pub mod account_profile;
+mod opening_capital;
 #[cfg(test)]
 mod login_storm;
 pub mod accounts;
 pub mod passwords;
 pub use passwords::PepperKeyring;
 pub mod agent_journal;
+pub mod missions;
 pub mod aggression;
 pub mod alliances;
 pub mod aurum_conversion;
@@ -55,6 +57,7 @@ pub mod inventory_trash;
 pub mod item_feed;
 pub mod item_moves;
 pub mod market;
+pub mod manufacturing;
 pub mod item_packaging;
 pub mod killrights;
 pub mod kills;
@@ -84,6 +87,7 @@ pub mod settings_statistics;
 pub mod skills;
 pub mod space;
 pub mod space_cargo;
+pub mod space_events;
 pub mod space_mining;
 pub mod space_salvage;
 pub mod standings;
@@ -97,6 +101,21 @@ pub mod station_presence;
 pub mod station_services;
 pub mod trades;
 pub mod universe;
+#[cfg(windows)]
+pub mod volume;
+mod wal_sync;
+
+/// Cumulative (main database, journal) bytes successfully submitted by
+/// the server process. Excludes sockets, other apps and filesystem metadata.
+/// These counters describe software writes. The OS may coalesce them.
+pub fn database_write_bytes() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    return wal_append::bytes();
+    #[cfg(not(windows))]
+    None
+}
+#[cfg(windows)]
+mod wal_append;
 pub mod wallet_ledger;
 pub mod wallet_reads;
 pub mod world_reports;
@@ -192,7 +211,7 @@ pub enum Error {
     NewerSchema(i64),
 }
 pub type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA_VERSION: i64 = 43;
+pub const SCHEMA_VERSION: i64 = 47;
 fn id(value: u64) -> Result<i64> {
     if value == 0 {
         return Err(Error::Invalid("ID must be positive"));
@@ -285,14 +304,26 @@ fn warm_statements(conn: &Connection, writer: bool) -> usize {
         .filter(|sql| conn.prepare_cached(sql).is_ok())
         .count()
 }
+#[cfg(test)]
 fn open_configured(path: &Path, statement_cache: usize) -> Result<Connection> {
+    open_writer(path, statement_cache, false)
+}
+fn open_writer(path: &Path, statement_cache: usize, compact: bool) -> Result<Connection> {
+    #[cfg(windows)]
+    let conn = wal_append::open(path)?;
+    #[cfg(not(windows))]
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.set_prepared_statement_cache_capacity(statement_cache);
-    // WAL with NORMAL sync: a commit writes its frames to the OS and
-    // never waits on the disk, so the single writer serves every pilot at memory speed.
-    // A server crash loses nothing; a power cut can lose what the checkpoint thread has
-    // not yet synced, at most about one SYNC_INTERVAL. The file stays consistent.
+    // Small, scattered mutations dominate an active universe. Establish
+    // the page size before entering WAL, only on an empty SSD database.
+    // Never rewrite an existing world or change a backup's layout.
+    if compact && path.metadata()?.len() == 0 {
+        conn.pragma_update(None, "page_size", 512)?;
+    }
+    // WAL with NORMAL sync sends each commit to the OS. A power cut can
+    // lose commits since the last completed flush. Keep the database
+    // consistent and do the periodic disk work on the background thread.
     conn.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
     )?;
@@ -304,36 +335,37 @@ fn open_configured(path: &Path, statement_cache: usize) -> Result<Connection> {
             "SQLite cannot provide WAL, NORMAL synchronous, and foreign keys",
         ));
     }
-    // The checkpoint thread moves pages out of the WAL, so a commit never does. The
-    // writer reads the database through a memory map, as the readers do, instead of
-    // a system call and copy per page it has not cached yet.
+    // The checkpoint thread moves pages out of the WAL, so a commit never does.
+    // The single writer can map pages that it has not cached yet.
     conn.execute_batch(
         "PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=1073741824;",
     )?;
+    if conn.pragma_query_value(None, "page_size", |r| r.get::<_, u32>(0))? == 512 {
+        conn.pragma_update(None, "cache_size", 8192)?;
+    }
     Ok(conn)
 }
 /// `PRAGMA synchronous` reads back 1 for NORMAL.
 const SYNCHRONOUS_NORMAL: i64 = 1;
-/// How often the durability thread puts the last moments' commits on disk: the most a
-/// power cut can lose (a few seconds). Commits never wait on the disk.
-/// A sync holds the WAL file, so a commit landing on it waits (measured on this PC:
-/// commits under 1 ms, 10-14 ms during a flush); a sync every few seconds, and only
-/// after new commits, means very few such commits.
+/// Target interval between flush starts when there are new commits.
+/// An overlapping sync or WAL restart can delay a writer on a busy disk.
 const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 /// A WAL sync or checkpoint at or above this is logged.
 const SLOW_WAL_SYNC: Duration = Duration::from_millis(5);
-/// The WAL moves into the database only once it holds this many frames. After a full
-/// move SQLite restarts the WAL, and the first commit after a restart must sync the
-/// WAL header (about 9 ms here): moving every few seconds made every first commit
-/// after a quiet moment pay it. Moving only a large WAL makes that rare.
+/// Trigger ordinary passive checkpoints on this many outstanding frames.
+/// The next writer after a full checkpoint may need to sync the WAL header.
 const CHECKPOINT_FRAMES: u64 = 8192;
 /// What the writer's commits tell the durability thread, without a lock.
 #[derive(Default)]
 struct WalProgress {
+    /// Windows only. Give the last stage of a checkpoint a turn between jobs.
+    turns: wal_sync::Turns,
     /// Frames in the WAL after the last commit (SQLite's WAL hook).
     frames: AtomicU64,
     /// Commits so far; a change means there is something to sync.
     commits: AtomicU64,
+    /// Only allocated for a diagnostic run with storage profiling enabled.
+    traffic: Option<wal_sync::Traffic>,
 }
 /// A statement on a writing connection at or above this, triggers included, is logged
 /// with its SQL, as `slow call:` is for a whole call: the writer serializes every pilot.
@@ -465,8 +497,16 @@ fn open_reader(path: &Path, statement_cache: usize) -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.set_prepared_statement_cache_capacity(statement_cache);
     conn.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=1073741824;",
+        "PRAGMA query_only=ON; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY;",
     )?;
+    // On Windows, let SQLite keep the individual pages in the reader cache.
+    // This avoids repeatedly opening file mappings after WAL changes while
+    // the drive is still flushing recently checkpointed database pages.
+    conn.execute_batch(if cfg!(windows) {
+        "PRAGMA mmap_size=0;"
+    } else {
+        "PRAGMA mmap_size=1073741824;"
+    })?;
     let mut conn = conn;
     log_slow_statements(&mut conn, false)?;
     Ok(conn)
@@ -606,10 +646,8 @@ impl Drop for ReaderLease<'_> {
         self.readers.returned.notify_all();
     }
 }
-/// Durability off the writer thread: every few seconds, if anything was committed,
-/// sync the WAL file (the commits are then safe from a power cut), and move a large
-/// WAL into the database. PASSIVE never waits on a reader or the writer; it does what
-/// it can and comes back on the next turn.
+/// Flush recent commits off the writer thread and let SQLite copy pending
+/// pages in batches. Only request reuse of a large log with a small tail.
 struct Checkpointer {
     stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     thread: Option<thread::JoinHandle<()>>,
@@ -618,8 +656,17 @@ impl Checkpointer {
     fn start(path: PathBuf, progress: Arc<WalProgress>) -> Result<Self> {
         let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let signal = Arc::clone(&stop);
+        #[cfg(windows)]
+        let conn = wal_append::open(&path)?;
+        #[cfg(not(windows))]
         let conn = Connection::open(&path)?;
-        conn.busy_timeout(Duration::from_millis(50))?;
+        // Only the durability worker uses this short wait. Under a steady
+        // write load the old 10 ms budget could expire between consecutive
+        // commits, repeatedly leaving SQLite to fall back to a passive copy.
+        conn.busy_timeout(wal_sync::RESTART_WAIT)?;
+        // Open the main database before asking SQLite for its live WAL state.
+        let _: String = conn.pragma_query_value(Some("main"), "journal_mode", |r| r.get(0))?;
+        let page_size: u64 = conn.pragma_query_value(Some("main"), "page_size", |r| r.get(0))?;
         let mut wal = path.into_os_string();
         wal.push("-wal");
         let wal = PathBuf::from(wal);
@@ -628,11 +675,17 @@ impl Checkpointer {
             .spawn(move || {
                 let (lock, wake) = &*signal;
                 let Ok(mut stopped) = lock.lock() else { return };
-                let mut synced = progress.commits.load(Ordering::Acquire);
+                let mut synced = 0;
+                let mut maintenance = wal_sync::Maintenance::new(&progress.turns, page_size);
+                let mut delay = SYNC_INTERVAL;
                 loop {
-                    let Ok((next, _)) = wake.wait_timeout(stopped, SYNC_INTERVAL) else {
+                    // Windows can wake this condition variable spuriously.
+                    // Only shutdown may shorten the interval. Flushing on an
+                    // unrelated wake can turn a busy log into a sync per commit.
+                    let Ok((next, _)) = wake.wait_timeout_while(stopped, delay, |stop| !*stop) else {
                         return;
                     };
+                    delay = SYNC_INTERVAL;
                     stopped = next;
                     if *stopped {
                         return;
@@ -642,25 +695,29 @@ impl Checkpointer {
                         continue;
                     }
                     let started = std::time::Instant::now();
-                    let what = if progress.frames.load(Ordering::Acquire) >= CHECKPOINT_FRAMES {
-                        // Syncs the WAL first, then moves it and syncs the database.
-                        let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
-                        "checkpoint"
-                    } else if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&wal) {
-                        // Every commit's frames are already written to the OS; this puts
-                        // them on disk without moving or restarting the WAL.
-                        let _ = file.sync_data();
-                        "sync"
-                    } else {
-                        "open"
+                    let frames = progress.frames.load(Ordering::Acquire);
+                    let what = match maintenance.turn(&conn, &wal, frames) {
+                        Ok(action) => action,
+                        Err(error) => {
+                            // Never mark a failed sync as complete. Even if
+                            // nobody commits again the next turn must retry.
+                            eprintln!("wal maintenance failed: {error}");
+                            continue;
+                        }
                     };
                     // A commit landing on a sync waits for it, and the one writer serves
                     // every pilot: say when one is long enough to be felt.
                     let took = started.elapsed();
+                    #[cfg(windows)]
+                    wal_append::report();
+                    delay = SYNC_INTERVAL.saturating_sub(took);
                     if took >= SLOW_WAL_SYNC {
                         eprintln!("slow wal {what}: {:.2} ms", ms(took));
                     }
                     synced = commits;
+                    if let Some(traffic) = &progress.traffic {
+                        traffic.report_if_due();
+                    }
                 }
             })?;
         Ok(Self {
@@ -702,12 +759,24 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         return Err(Error::NewerSchema(version));
     }
     if version == SCHEMA_VERSION {
-        inventory_trash::ensure_pending_index(conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        inventory_trash::ensure_pending_index(&tx)?;
+        tx.commit()?;
         return Ok(());
     }
-    // Development databases are never upgraded. An empty file is built at the
-    // current schema, and a schema change is applied to the working database by
-    // hand.
+    // 44 has sealed journal origins. 45 has Security tickets, which move
+    // into the shared agent ledger without changing progress or balances.
+    if matches!(version, 44..=46) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if version < 46 {
+            missions::migrate(&tx)?;
+        }
+        missions::migrate_installations(&tx)?;
+        inventory_trash::ensure_pending_index(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        return Ok(());
+    }
     if version != 0 {
         return Err(Error::Conflict(
             "this development database predates the current schema; build a new one",
@@ -749,6 +818,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     development_commands::migrate(&tx)?;
     standings::migrate(&tx)?;
     agent_journal::migrate(&tx)?;
+    missions::migrate(&tx)?;
+    missions::migrate_installations(&tx)?;
     universe::migrate(&tx)?;
     killrights::migrate(&tx)?;
     formal_wars::migrate(&tx)?;
@@ -815,6 +886,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     docked_relocation::migrate_runtime_guard(&tx)?;
     space_mining::migrate(&tx)?;
     npc_bounties::migrate(&tx)?;
+    space_events::migrate(&tx)?;
     market::migrate(&tx)?;
     module_repair::migrate(&tx)?;
     notices::migrate(&tx)?;
@@ -872,6 +944,7 @@ const LEDGER_RESERVE: &str = "publication reserve";
 struct Shared {
     ledger: Ledger,
     profile_storage: AtomicBool,
+    measure_wal: bool,
     lifecycle: Mutex<Lifecycle>,
     path: PathBuf,
     static_leases: Arc<AtomicUsize>,
@@ -996,13 +1069,26 @@ impl Storage {
             Some(lock)
         };
         let path = std::fs::canonicalize(path)?;
+        #[cfg(windows)]
+        let compact = !read_only && path.metadata()?.len() == 0
+            && crate::volume::seek_penalty(&path) == Some(false);
+        #[cfg(not(windows))]
+        let compact = false;
         let (sender, receiver) = mpsc::sync_channel::<Job>(queue_capacity);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let character_publications =
             Arc::new(character_publication::PublicationReleases::new(limits.publications));
         let worker_publications = Arc::clone(&character_publications);
-        let wal_progress = Arc::new(WalProgress::default());
+        let profile = std::env::var_os("CRUCYSIAN_PROFILE_STORAGE_MICROS").is_some();
+        // WAL attribution does not need per-statement SQL capture. Keep
+        // long duration measurements cheap enough to use on a busy host.
+        let measure_wal = profile || std::env::var_os("CRUCYSIAN_WAL_TRAFFIC").is_some();
+        let wal_progress = Arc::new(WalProgress {
+            traffic: (measure_wal && !read_only).then(wal_sync::Traffic::default),
+            ..Default::default()
+        });
         let commit_progress = Arc::clone(&wal_progress);
+        let job_progress = Arc::clone(&wal_progress);
         let item_projection = Arc::new(item_feed::ItemProjection::default());
         let writer_projection = Arc::clone(&item_projection);
         let roster_generation = Arc::new(corporation_lookup::RosterGeneration::default());
@@ -1020,18 +1106,23 @@ impl Storage {
                         }
                         Ok(c)
                     })
-                } else { open_configured(&path, limits.statement_cache).and_then(|mut c| {
+                } else { open_writer(&path, limits.statement_cache, compact).and_then(|mut c| {
                     character_publication::install_fence_function(
                         &c,
                         Arc::clone(&worker_publications),
                     )?;
                     migrate(&mut c)?;
+                    combat_checkpoint::reconcile_spent_slots(&mut c)?;
                     c.execute_batch(startup_coverage::SCHEMA)?;
                     // Profile live work only: schema setup is one-time and not a pilot's wait.
                     log_slow_statements(&mut c, true)?;
                     // Each commit tells the durability thread what it left in the WAL.
                     c.wal_hook(Some(move |_: &mut rusqlite::hooks::Wal, frames: std::ffi::c_int| {
-                        commit_progress.frames.store(frames.max(0) as u64, Ordering::Release);
+                        let frames = frames.max(0) as u64;
+                        if let Some(traffic) = &commit_progress.traffic {
+                            traffic.commit(commit_progress.frames.load(Ordering::Relaxed), frames);
+                        }
+                        commit_progress.frames.store(frames, Ordering::Release);
                         commit_progress.commits.fetch_add(1, Ordering::AcqRel);
                         Ok(())
                     }))?;
@@ -1044,6 +1135,7 @@ impl Storage {
                             return Ok(());
                         }
                         while let Ok(job) = receiver.recv() {
+                            let _job = (cfg!(windows) && !read_only).then(|| job_progress.turns.job());
                             // After anything that may have written: the pilots it
                             // changed are quiet again (character_publication.rs).
                             worker_publications.drain(&mut conn)?;
@@ -1068,9 +1160,8 @@ impl Storage {
             Ok(Ok(())) => Ok(Self {
                 shared: Arc::new(Shared {
                     ledger: Ledger::default(),
-                    profile_storage: AtomicBool::new(
-                        std::env::var_os("CRUCYSIAN_PROFILE_STORAGE_MICROS").is_some(),
-                    ),
+                    profile_storage: AtomicBool::new(profile),
+                    measure_wal: measure_wal && !read_only,
                     lifecycle: Mutex::new(Lifecycle {
                         sender: Some(sender),
                         worker: Some(worker),
@@ -1155,6 +1246,7 @@ impl Storage {
         let queued = std::time::Instant::now();
         let (tx, rx) = mpsc::sync_channel(1);
         let projection = Arc::clone(&self.shared.item_projection);
+        let measure_wal = self.shared.measure_wal;
         let profiled = self.shared.profile_storage.load(Ordering::Acquire);
         let ledger = self.shared.ledger.on.load(Ordering::Acquire);
         {
@@ -1173,9 +1265,15 @@ impl Storage {
                     if profiled {
                         begin_statement_profile();
                     }
+                    if measure_wal {
+                        wal_sync::Traffic::site(site.file(), site.line());
+                    }
                     let rows_before = conn.total_changes();
                     let result = f(conn);
                     let ran = started.elapsed();
+                    if measure_wal {
+                        wal_sync::Traffic::between_jobs();
+                    }
                     let changed = conn.total_changes() != rows_before;
                     let statements = end_statement_profile();
                     // The projection must hold this commit before its caller knows.
@@ -1807,7 +1905,7 @@ mod tests {
         assert!(times.iter().all(|t| *t < Duration::from_millis(3)), "{times:?}");
         Ok(())
     }
-    /// Opt-in: a brand-new database must have exactly the working database's schema.
+    /// Opt-in: a fresh database with the same services must have exactly the working schema.
     /// Set CRUCYSIAN_SCHEMA_COMPARE to the working database (opened read-only).
     #[test]
     #[ignore = "needs CRUCYSIAN_SCHEMA_COMPARE pointing at the working database"]
@@ -1830,7 +1928,24 @@ mod tests {
             }
             Ok(out)
         };
-        let (fresh, working) = (schema(&fresh)?, schema(Path::new(&working))?);
+        let working = schema(Path::new(&working))?;
+        // These services install independent schemas when first used. Apply
+        // the canonical SQL only to the empty fixture. Keep every table,
+        // trigger and index in the comparison, including partial installs.
+        {
+            let clean = Connection::open(&fresh)?;
+            for (table, sql) in [
+                ("table market_orders", market_common::SCHEMA_SQL),
+                ("table market_seed_state", market_common::crucible::SEED_SCHEMA),
+                ("table manufacturing_jobs", include_str!("manufacturing/schema.sql")),
+                ("table account_opening_capital", opening_capital::SCHEMA),
+            ] {
+                if working.contains_key(table) {
+                    clean.execute_batch(sql)?;
+                }
+            }
+        }
+        let fresh = schema(&fresh)?;
         let mut differences = Vec::new();
         for key in fresh.keys().chain(working.keys()).collect::<std::collections::BTreeSet<_>>() {
             match (fresh.get(key), working.get(key)) {

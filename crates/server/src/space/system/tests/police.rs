@@ -74,7 +74,7 @@ fn the_police_warn_then_hunt_a_pilot_concord_dislikes() {
     task.route_bubbles(Vec::new());
     seconds(&mut task, 40);
     assert!(hunters(&task).iter().all(|ball| task.park.bubble_of(*ball) == task.park.bubble_of(1001)));
-    for ball in police { task.begin_loss(ball, true); }
+    for ball in police { task.begin_loss(ball, losses::Cause::Other); }
     assert!(hunters(&task).is_empty());
     seconds(&mut task, 30);
     assert_eq!(hunters(&task).len(), 2);

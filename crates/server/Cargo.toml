@@ -30,7 +30,7 @@ image = { version = "0.25.10", default-features = false, features = ["dds", "jpe
 rusqlite.workspace = true
 rsa.workspace = true
 sha1 = { version = "0.11", features = ["oid"] }
-des = "0.9"
+des = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 zeroize = { version = "1", features = ["derive"] }
 crucysian-cache = { path = "../cache" }
@@ -42,6 +42,7 @@ crucysian-lan = { path = "../lan" }
 crucysian-simulation = { path = "../simulation" }
 
 [features]
+day-test = ["crucysian-domain/day-test"]
 # Tests that build their own static publication as a fixture.
 publish = ["crucysian-storage/publish"]
 

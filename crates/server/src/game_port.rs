@@ -1,7 +1,7 @@
 //! Who may reach the game's own port. The game listens on this PC only, so what is
 //! left to keep out is a program here that carries a stranger's connection in from
-//! the internet (a tunnel such as ngrok, playit or ssh). Only EVE itself may connect,
-//! or this server's own LAN door, which has already proven the PC behind it.
+//! the internet (a tunnel such as ngrok, playit or ssh). Only EVE itself,
+//! this server's own LAN door, or the local Pilots program the owner enabled in Setup.
 use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
@@ -51,7 +51,15 @@ impl GamePort {
         let Ok(program) = self.callers.program(local, peer) else {
             return false;
         };
-        let admitted = self.callers.is_eve(&program) || is_benchmark(&program);
+        let admitted = self.callers.is_eve(&program)
+            || is_benchmark(&program)
+            || (local.ip().is_loopback()
+                && peer.ip().is_loopback()
+                && program.ends_with("crucysian-pilots.exe")
+                && std::env::current_exe().is_ok_and(|server| {
+                    installed_pilots(&program, &server, Path::new("config/pilots.json"))
+                        .unwrap_or(false)
+                }));
         if !admitted {
             self.log_refusal(program);
         }
@@ -61,12 +69,66 @@ impl GamePort {
         let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
         if refused.len() < REFUSALS_LOGGED && !refused.contains(&program) {
             eprintln!(
-                "refused a connection to the game from {}: only the EVE client may connect",
+                "refused a connection to the game from {}: this program is not an enabled client",
                 program.display()
             );
             refused.insert(program);
         }
     }
+}
+
+/// Setup records the digest of the exact companion it enables. This only admits a
+/// local program to the login screen. It still has to log in like any other player.
+fn installed_pilots(program: &Path, server: &Path, settings: &Path) -> Result<bool> {
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    #[derive(Deserialize)]
+    struct Choice {
+        settings: Switch,
+        program_sha256: String,
+    }
+    #[derive(Deserialize)]
+    struct Switch {
+        version: u8,
+        enabled: bool,
+    }
+    let program = program.canonicalize()?;
+    if program != server.canonicalize()?.with_file_name("crucysian-pilots.exe") {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(settings)?.take(16385).read_to_end(&mut bytes)?;
+    if bytes.len() > 16384 {
+        return Ok(false);
+    }
+    let choice: Choice = serde_json::from_slice(&bytes)?;
+    if choice.settings.version != 1 || !choice.settings.enabled {
+        return Ok(false);
+    }
+    // A login wave can open thousands of connections. Windows holds the running
+    // image open. Recheck its identity on a replacement and the opt-in on every call.
+    static IMAGE: Mutex<Option<(PathBuf, std::time::SystemTime, u64, String)>> = Mutex::new(None);
+    let mut file = std::fs::File::open(&program)?;
+    let metadata = file.metadata()?;
+    let modified = metadata.modified()?;
+    let mut image = IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, time, size, digest)) = &*image
+        && path == &program && *time == modified && *size == metadata.len()
+    {
+        return Ok(digest == &choice.program_sha256);
+    }
+    let mut hash = Sha256::new();
+    let mut block = [0_u8; 32768];
+    loop {
+        let n = file.read(&mut block)?;
+        if n == 0 { break; }
+        hash.update(&block[..n]);
+    }
+    let digest = base16ct::lower::encode_string(&hash.finalize());
+    let accepted = digest == choice.program_sha256;
+    *image = Some((program, modified, metadata.len(), digest));
+    Ok(accepted)
 }
 
 /// The login benchmarks, in a developer's own copy only (see build.rs): the programs
@@ -135,6 +197,35 @@ mod tests {
         // However often the tunnel tries, it is logged once.
         assert!(!admits(2).await);
         assert_eq!(port.refused.lock().unwrap().len(), 1);
+    }
+    #[test]
+    fn pilots_require_an_explicit_opt_in_and_the_installed_build() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let server = dir.path().join("crucysian-server.exe");
+        let program = dir.path().join("crucysian-pilots.exe");
+        let outside = other.path().join("crucysian-pilots.exe");
+        let settings = dir.path().join("pilots.json");
+        for path in [&server, &program, &outside] {
+            std::fs::write(path, b"original")?;
+        }
+        let save = |enabled| {
+            std::fs::write(&settings, serde_json::json!({
+                "program_sha256":base16ct::lower::encode_string(&Sha256::digest(b"original")),
+                "settings":{"version":1,"enabled":enabled}
+            }).to_string())
+        };
+        assert!(installed_pilots(&program, &server, &settings).is_err());
+        save(true)?;
+        assert!(installed_pilots(&program, &server, &settings)?);
+        assert!(!installed_pilots(&outside, &server, &settings)?);
+        save(false)?;
+        assert!(!installed_pilots(&program, &server, &settings)?);
+        save(true)?;
+        std::fs::write(&program, b"changed")?;
+        assert!(!installed_pilots(&program, &server, &settings)?);
+        Ok(())
     }
     #[test]
     fn a_benchmark_is_only_one_built_beside_the_server() {

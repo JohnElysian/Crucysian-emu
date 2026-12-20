@@ -28,6 +28,10 @@ impl PhaseTimer {
     pub fn finish(self) {
         let total: Duration = self.phases.iter().map(|(_, t)| *t).sum();
         if total >= SLOW_OPERATION {
+            #[cfg(feature = "day-test")]
+            if !crate::space::exercise::PHASES.sample(total) {
+                return;
+            }
             let parts: Vec<String> = self
                 .phases
                 .iter()

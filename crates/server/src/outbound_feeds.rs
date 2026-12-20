@@ -71,7 +71,7 @@ pub struct PreparedFeedEvent {
 /// What a writer takes from one feed in one look.
 pub(super) enum Run {
     /// The next events to send, in order, each with its order.
-    Taken(Vec<(u64, Taken)>),
+    Taken(Vec<(u64, Taken, FedCharge)>),
     /// An event is waiting but a hold or seal keeps it back.
     Held,
     /// Nothing to send yet (the writer is parked here): the feed's end then.
@@ -83,7 +83,6 @@ pub(super) enum Run {
 pub(super) struct Taken {
     pub(super) value: Arc<PreparedBroadcast>,
     pub(super) recipient: ChatRecipient,
-    pub(super) charge: usize,
 }
 
 impl Feed {
@@ -145,7 +144,8 @@ impl Feed {
         let at = hub.next_order();
         if let Some(member) = log.members.get_mut(&session_id) {
             // A member mid-transition (a relocation) is sent nothing after its seal.
-            member.until = Some(at.min(member.status.sealed_at.load(Ordering::Acquire)));
+            member.until = Some(at.min(*member.status.feed_cutoff()));
+            member.status.recheck_feeds.store(true, Ordering::Release);
             member.status.notify.notify_one();
         }
     }
@@ -218,9 +218,8 @@ impl Feed {
     pub(super) fn take_run(
         &self,
         session_id: u64,
-        sealed_at: u64,
         status: &Arc<SlotStatus>,
-        max: usize,
+        hub: &OutboundHub,
     ) -> Run {
         let mut log = self.log();
         let base = log.base;
@@ -235,11 +234,17 @@ impl Feed {
             return Run::Gone;
         };
         if !selection_live(&member.recipient.lease) || !Arc::ptr_eq(&member.status, status) {
+            if member.parked {
+                parked.retain(|id| *id != session_id);
+            }
             members.remove(&session_id);
             return Run::Gone;
         }
         if member.next >= end {
             if member.until.is_some() {
+                if member.parked {
+                    parked.retain(|id| *id != session_id);
+                }
                 members.remove(&session_id);
                 return Run::Gone;
             }
@@ -249,8 +254,11 @@ impl Feed {
             }
             return Run::Empty(end);
         }
+        // Read inside the append lock so a cached cutoff can never let an
+        // event published after a new transition escape into the old session.
+        let sealed_at = *status.feed_cutoff();
         let mut taken = Vec::new();
-        while member.next < end && taken.len() < max {
+        while member.next < end && taken.len() < hub.limits.feed_run {
             let event = &events[(member.next - base) as usize];
             if member.until.is_some_and(|until| event.order > until) {
                 if taken.is_empty() {
@@ -267,8 +275,10 @@ impl Feed {
                 Taken {
                     value: Arc::clone(&event.value),
                     recipient: member.recipient.clone(),
-                    charge: event.charge,
                 },
+                // Charge before advancing the cursor, under the same lock
+                // used by sent_before. The writer owns this until its receipt.
+                hub.charge_fed(status, event.charge),
             ));
             member.next += 1;
         }
@@ -277,6 +287,9 @@ impl Feed {
     /// The absolute index after the last event appended.
     pub(super) fn end(&self) -> u64 {
         self.end.load(Ordering::Acquire)
+    }
+    pub(super) fn contains(&self, session: u64, status: &Arc<SlotStatus>) -> bool {
+        self.log().members.get(&session).is_some_and(|m| Arc::ptr_eq(&m.status, status))
     }
     /// Whether everything ordered before `order` has been taken for this member.
     pub(super) fn sent_before(&self, session_id: u64, order: u64) -> bool {
@@ -317,7 +330,9 @@ pub(crate) struct FedCharge {
 }
 impl Drop for FedCharge {
     fn drop(&mut self) {
-        self.status.usage.messages.fetch_sub(1, Ordering::AcqRel);
+        if self.status.usage.messages.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.status.usage.changed.notify_waiters();
+        }
         // Only a transition on this session waits on in-flight messages.
         if self.status.transition_pending.load(Ordering::Acquire) {
             self.global.revision.fetch_add(1, Ordering::Release);

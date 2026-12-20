@@ -226,21 +226,37 @@ pub(super) fn snapshot_with_skills_in_transaction(
     {
         return Err(Error::Invalid("invalid selected dogma snapshot context"));
     }
-    let (account, character, revision) = (
-        id(request.account_id)?,
-        id(request.character_id)?,
-        id(expected_context_revision)?,
-    );
-    if skills.character_id != request.character_id {
-        return Err(Error::Integrity(
-            "dogma skill snapshot owner mismatch".into(),
-        ));
-    }
-    let profile = characters::snapshot_in_transaction(tx, account, character)?;
-    if profile.context_revision != revision as u64
+    let profile = characters::snapshot_in_transaction(tx, id(request.account_id)?, id(request.character_id)?)?;
+    if profile.context_revision != expected_context_revision
         || profile.delete_prepare_time.is_some_and(|v| v > 0)
     {
         return Err(Error::Conflict("selected dogma context changed"));
+    }
+    snapshot_with_profile(tx, profile, max_items, skills)
+}
+
+/// A selected request still uses the ordinary playable context. Unbound
+/// settlement may instead evaluate a pilot suspended at character selection.
+pub(super) fn training_snapshot(
+    tx: &Transaction<'_>, request: SkillRequest, skills: SkillSnapshot,
+) -> Result<DockedDogmaSnapshot> {
+    if let Some(revision) = request.expected_context_revision {
+        return snapshot_with_skills_in_transaction(tx, request, revision, MAX_ITEMS, skills);
+    }
+    let profile = crate::character_termination::training_profile(
+        tx, id(request.account_id)?, id(request.character_id)?,
+    )?;
+    snapshot_with_profile(tx, profile, MAX_ITEMS, skills)
+}
+
+fn snapshot_with_profile(
+    tx: &Transaction<'_>, profile: CharacterStateSnapshot, max_items: usize, skills: SkillSnapshot,
+) -> Result<DockedDogmaSnapshot> {
+    let (account, character) = (id(profile.account_id)?, id(profile.character_id)?);
+    if skills.character_id != profile.character_id {
+        return Err(Error::Integrity(
+            "dogma skill snapshot owner mismatch".into(),
+        ));
     }
     let ship_condition = ship_condition_in_transaction(tx, character, id(profile.ship_item_id)?)?
         .ok_or(Error::IncompleteCharacterProfile)?;
@@ -499,6 +515,31 @@ impl Storage {
         rules: Arc<SkillRules>,
         max_items: usize,
     ) -> Result<DockedDogmaSnapshot> {
+        self.read_current_dogma(request, rules, max_items, |_, snapshot| Ok(snapshot))
+    }
+
+    /// Read the ship and its stored charge samples at one committed revision.
+    /// An item delivery can advance the pilot's data revision even during
+    /// undock. Keep the same reader until both projections are complete.
+    pub fn current_dogma_with_charges(
+        &self,
+        request: SkillRequest,
+        rules: Arc<SkillRules>,
+        max_items: usize,
+    ) -> Result<(DockedDogmaSnapshot, charges::ChargeSnapshot)> {
+        self.read_current_dogma(request, rules, max_items, |tx, snapshot| {
+            let charges = charges::snapshot_with_profile(tx, snapshot.profile.clone())?;
+            Ok((snapshot, charges))
+        })
+    }
+
+    fn read_current_dogma<T>(
+        &self,
+        request: SkillRequest,
+        rules: Arc<SkillRules>,
+        max_items: usize,
+        project: impl FnOnce(&Transaction<'_>, DockedDogmaSnapshot) -> Result<T>,
+    ) -> Result<T> {
         let expected = request
             .expected_context_revision
             .ok_or(Error::Invalid("selected dogma context required"))?;
@@ -507,13 +548,14 @@ impl Storage {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let skill_snapshot =
                 skills::current_snapshot_in_transaction(&tx, request, &rules, evaluator.as_ref())?;
-            let result = snapshot_with_skills_in_transaction(
+            let snapshot = snapshot_with_skills_in_transaction(
                 &tx,
                 request,
                 expected,
                 max_items,
                 skill_snapshot,
             )?;
+            let result = project(&tx, snapshot)?;
             tx.commit()?;
             Ok(result)
         })
@@ -544,6 +586,10 @@ mod tests {
         let snapshot = db.docked_dogma_snapshot(request, 1, Arc::clone(&rules), 64)?;
         let selection = db.selection_dogma_snapshot(request, Arc::clone(&rules), 64)?;
         assert!(selection.charges.is_none());
+        assert!(matches!(
+            db.current_dogma_with_charges(request, Arc::clone(&rules), 64),
+            Err(Error::IncompleteCharacterProfile)
+        ));
         assert_eq!(selection.snapshot.profile.data_revision, snapshot.profile.data_revision);
         assert!(db.selection_dogma_snapshot(SkillRequest { account_id: 2, ..request }, Arc::clone(&rules), 64).is_err());
         assert!(db.selection_dogma_snapshot(SkillRequest { expected_context_revision: Some(2), ..request }, Arc::clone(&rules), 64).is_err());

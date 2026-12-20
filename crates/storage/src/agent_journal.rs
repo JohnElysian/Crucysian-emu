@@ -1,8 +1,7 @@
 //! Sealed new-character mission and research journal authority.
 //!
-//! Version 1 represents only a genuinely new, initialized-empty journal.
-//! Mission/research creation and state transitions are deliberately not exposed;
-//! an older or otherwise uninitialized character is not treated as empty.
+//! The sealed creation record proves the starting state. Assignments are
+//! journal children with independent state transitions and expiry.
 use super::{CharacterStateSnapshot, Error, Result, Storage, characters, id};
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -13,9 +12,10 @@ pub struct AgentJournalRequest {
     pub character_id: u64,
     pub expected_context_revision: u64,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentJournalContents {
     InitializedEmpty,
+    Missions(Vec<super::missions::Mission>),
 }
 pub struct AgentJournalSnapshot {
     pub profile: CharacterStateSnapshot,
@@ -62,6 +62,13 @@ pub(super) fn initialize_character(
     )?;
     Ok(())
 }
+pub(crate) fn origin(tx:&Transaction<'_>, character:i64, profile:&CharacterStateSnapshot)->Result<u64>{
+    let row:Option<(i64,i64,i64,i64)>=tx.prepare_cached("SELECT policy_version,missions_initialized_empty,research_initialized_empty,initialized_filetime FROM character_agent_journal_initializations WHERE character_id=?1")?.query_row([character],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let (policy,missions,research,created)=row.ok_or(Error::IncompleteCharacterProfile)?;
+    if policy!=NEW_AGENT_JOURNAL_POLICY_VERSION as i64||missions!=1||research!=1||created<=0||created as u64!=profile.created_filetime{return Err(Error::Integrity("invalid agent journal initialization".into()));}
+    Ok(created as u64)
+}
+
 impl Storage {
     pub fn agent_journal_snapshot(
         &self,
@@ -76,10 +83,12 @@ impl Storage {
             let tx=conn.transaction()?;
             let profile=characters::snapshot_in_transaction(&tx,account,character)?;
             if profile.context_revision!=context as u64||profile.delete_prepare_time.is_some_and(|v|v>0){return Err(Error::Conflict("agent journal selected context changed"));}
-            let row:Option<(i64,i64,i64,i64)>=tx.prepare_cached("SELECT policy_version,missions_initialized_empty,research_initialized_empty,initialized_filetime FROM character_agent_journal_initializations WHERE character_id=?1")?.query_row([character],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-            let (policy,missions,research,created)=row.ok_or(Error::IncompleteCharacterProfile)?;
-            if policy!=NEW_AGENT_JOURNAL_POLICY_VERSION as i64||missions!=1||research!=1||created<=0||created as u64!=profile.created_filetime{return Err(Error::Integrity("invalid agent journal initialization".into()));}
-            tx.commit()?;Ok(AgentJournalSnapshot{profile,initialized_filetime:created as u64,contents:AgentJournalContents::InitializedEmpty})
+            let initialized_filetime=origin(&tx,character,&profile)?;
+            let now=crucysian_domain::clock::filetime_now().map_err(|_|Error::Invalid("invalid journal clock"))?;
+            let open=super::missions::active(&tx,character,id(now)?)?;
+            let contents=if open.is_empty(){AgentJournalContents::InitializedEmpty}else{AgentJournalContents::Missions(open)};
+            tx.commit()?;
+            Ok(AgentJournalSnapshot{profile,initialized_filetime,contents})
         })
     }
 }

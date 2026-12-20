@@ -267,6 +267,40 @@ impl SlashService {
         let nonce = nonce()?;
         let operation = skill_operation(&command, session, &selected, &nonce, &self.manifest);
         let text = match command {
+            ParsedCommand::MaxStandings => {
+                admin(session)?;
+                let request = crate::missions::request(&selected);
+                let storage = self.storage.clone();
+                let hub = Arc::clone(&self.outbound);
+                let limits = self.limits;
+                let identity = session.outbound_identity();
+                let space = self.space.clone();
+                let system = selected.is_in_space().then_some(selected.solar_system_id);
+                let count = self.work.submit(move || -> Result<usize> {
+                    let at = i64::try_from(crucysian_domain::clock::filetime_now()?)?;
+                    let who = SelectedIdentity { character_id: request.character_id, context_revision: request.expected_context_revision };
+                    let (changes,pending) = storage.prepare_max_agent_standings(request,at,move|changes|{
+                        use crate::wire::Out;
+                        if changes.is_empty() { return Ok(None); }
+                        // One stock five-field modification per standing, batched
+                        // into one event. 1.0 closes the full distance to +10.
+                        let rows = changes.iter().map(|s| Out::Tuple(vec![
+                            i64::from(s.from_id).into(), request.character_id.into(),
+                            1.0.into(), (-1.0).into(), 1.0.into()
+                        ])).collect();
+                        let event=crate::missions::event("OnStandingsModified",vec![Out::List(rows)],limits)
+                            .map_err(|_|crucysian_storage::Error::Invalid("GM standing notification"))?;
+                        hub.try_reserve_selected_at(identity,who,&[event]).map(Some)
+                            .map_err(|_|crucysian_storage::Error::PublicationBusy)
+                    })?;
+                    if let Some(pending)=pending {pending.commit();}
+                    if let (Some(space),Some(system))=(space,system) {
+                        space.refresh_agent_factions(system,request.character_id,&changes);
+                    }
+                    Ok(changes.len())
+                }).map_err(internal)?.await.map_err(internal)?.map_err(internal)?;
+                format!("Mission standings at +10.00. Updated {count} personal standings. Security status is unchanged.")
+            }
             ParsedCommand::AllSkills => {
                 admin(session)?;
                 let snapshot = self
@@ -686,7 +720,7 @@ impl SlashService {
             }
         }
         if roles.contains_all(ROLE_ADMIN) {
-            groups.push("/allskills, /gmskills, /giveskill me TYPEID LEVEL".to_owned());
+            groups.push("/allskills, /gmskills, /giveskill me TYPEID LEVEL, /maxstandings".to_owned());
             groups.push("/ban ACCOUNT, /unban ACCOUNT, /deactivate ACCOUNT, /activate ACCOUNT".to_owned());
             if in_space {
                 if let Some(space) = &self.space {
@@ -694,7 +728,7 @@ impl SlashService {
                     groups.push("/solar SYSTEM, /tele OBJECT (/tp), /dummy [SHIP] [COUNT], /god, /heal, /clear, /clearwrecks, /nuke, /concord, /speed MULTIPLIER, /boom".to_owned());
                 }
             } else {
-                groups.push("/ship NAME or TYPEID, /apoc, /raven [torp], /snowballs, /shipclear, /itemclear, /dsolar SYSTEM, /lp AMOUNT, /gmitems, /gmweapons".to_owned());
+                groups.push("/ship NAME or TYPEID, /caracal [navy], /apoc, /raven [torp|navy], /snowballs, /shipclear, /itemclear, /dsolar SYSTEM, /lp AMOUNT, /gmitems, /gmweapons".to_owned());
             }
         }
         self.text_reply(groups.join(" | "))
@@ -1146,6 +1180,7 @@ enum ParsedCommand {
         amount: u32,
     },
     AllSkills,
+    MaxStandings,
     GmSkills,
     GmShips,
     /// `/dummy [typeID|name] [count]`: dummy targets around the pilot's ship;
@@ -1340,11 +1375,19 @@ fn parse(text: &str) -> Result<ParsedCommand> {
             amount: number(amount)?,
         },
         ("/allskills", [_]) => ParsedCommand::AllSkills,
+        ("/maxstandings", [_]) => ParsedCommand::MaxStandings,
+        ("/caracal", [_]) => ParsedCommand::FittedHull(&crate::fitting::gm::CARACAL),
+        ("/caracal", [_, model]) if model.eq_ignore_ascii_case("navy") => {
+            ParsedCommand::FittedHull(&crate::fitting::gm::CARACAL_NAVY)
+        }
         ("/gmskills", [_]) => ParsedCommand::GmSkills,
         ("/gmships", [_]) => ParsedCommand::GmShips,
         ("/heal", [_]) => ParsedCommand::Heal,
         ("/god", [_]) => ParsedCommand::God,
         ("/raven", [_]) => ParsedCommand::FittedHull(&crate::fitting::gm::RAVEN),
+        ("/raven", [_, model]) if model.eq_ignore_ascii_case("navy") => {
+            ParsedCommand::FittedHull(&crate::fitting::gm::RAVEN_NAVY)
+        }
         ("/raven", [_, torp]) if torp.eq_ignore_ascii_case("torp") => {
             ParsedCommand::FittedHull(&crate::fitting::gm::RAVEN_TORPEDO)
         }
@@ -1651,6 +1694,10 @@ mod tests {
             ("/tele", ParsedCommand::TeleportUsage),
             ("/help", ParsedCommand::Help),
             ("/allskills", ParsedCommand::AllSkills),
+            ("/maxstandings", ParsedCommand::MaxStandings),
+            ("/caracal", ParsedCommand::FittedHull(&crate::fitting::gm::CARACAL)),
+            ("/caracal NAVY", ParsedCommand::FittedHull(&crate::fitting::gm::CARACAL_NAVY)),
+            ("/raven navy", ParsedCommand::FittedHull(&crate::fitting::gm::RAVEN_NAVY)),
             ("/gmskills", ParsedCommand::GmSkills),
             ("/gmships", ParsedCommand::GmShips),
             ("/gmweapons", ParsedCommand::GmWeapons { repeat: false }),
@@ -1724,6 +1771,8 @@ mod tests {
             "/isk 1.",
             "/isk 9999999999999999999999",
             "/allskills 5",
+            "/maxstandings other",
+            "/caracal 2",
             "/gmweapons more",
             "/ship",
             "/dsolar",

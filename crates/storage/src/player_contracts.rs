@@ -365,6 +365,7 @@ fn into_custody(
     place: i64,
     flag: i64,
     ship: i64,
+    now: u64,
     receipt: &mut MoveReceipt,
 ) -> Result<f64> {
     let held = read_held(tx, item)?;
@@ -377,10 +378,7 @@ fn into_custody(
     if quantity <= 0 || quantity > held.quantity {
         return Err(Error::Refused("ConCannotTradeItemSanity"));
     }
-    let insured: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM insurance_contracts WHERE ship_id=?1 AND status=0)")?.query_row([item],
-        |r| r.get(0),
-    )?;
-    if insured {
+    if held.singleton != 0 && super::insurance::expire_ship(tx, item as u64, now)?.is_some() {
         return Err(Error::Refused("ConInsuredShip"));
     }
     let taken = if quantity == held.quantity {
@@ -855,8 +853,9 @@ impl Storage {
             let mut line = 0;
             let mut volume = 0.0;
             let mut receipt = MoveReceipt::default();
+            let now = u64::try_from(new.now).map_err(|_| Error::Invalid("invalid contract time"))?;
             for (item, quantity) in &new.items {
-                volume += into_custody(tx, contract, &mut line, *item, *quantity, owner, place, new.flag, ship, &mut receipt)?;
+                volume += into_custody(tx, contract, &mut line, *item, *quantity, owner, place, new.flag, ship, now, &mut receipt)?;
             }
             if !receipt.moved.is_empty() || !receipt.resized.is_empty() {
                 outcome.items.push((owner, receipt));

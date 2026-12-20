@@ -180,11 +180,13 @@ fn layer(remaining: f64, raw: Damage, resonance: Damage) -> (f64, Damage) {
     if remaining <= 0.0 || effective <= 0.0 {
         return (0.0, if remaining <= 0.0 { raw } else { [0.0; 4] });
     }
-    if effective <= remaining {
+    if effective < remaining && remaining - effective > 8.0 * f64::EPSILON * remaining {
         return (effective, [0.0; 4]);
     }
-    let pass = 1.0 - remaining / effective;
-    (remaining, raw.map(|d| d * pass))
+    // Subtract in hit points before scaling each damage type. Rounding a
+    // fraction close to one before the subtraction can leave a lethal hit short.
+    let overflow = (effective - remaining).max(0.0);
+    (remaining, raw.map(|d| d / effective * overflow))
 }
 
 /// Shield, then armor, then hull. Negative or non-finite inputs count as zero.
@@ -441,6 +443,28 @@ mod tests {
         // An empty shield passes everything on.
         let a = apply_layers(&Layers { shield: 0.0, ..layers }, [20.0, 0.0, 0.0, 0.0]);
         assert_eq!(a, Applied { shield: 0.0, armor: 10.0, hull: 0.0 });
+    }
+
+    #[test]
+    fn exact_layer_totals_exhaust_the_hull_without_rounding_up_real_shortfalls() {
+        let layers = Layers {
+            shield: 300.0, armor: 300.0, hull: 400.0,
+            shield_resonance: [1.0; 4], armor_resonance: [0.5; 4], hull_resonance: [1.0; 4],
+        };
+        let hit = |l: &Layers, em| apply_layers(l, [em, 0.0, 0.0, 0.0]);
+        assert_eq!(hit(&layers, 1_300.0), Applied { shield: 300.0, armor: 300.0, hull: 400.0 });
+        assert!(hit(&layers, 1_300.0 - 1e-8).hull < 400.0);
+        assert_eq!(hit(&layers, 1_301.0).hull, 400.0);
+        for s in 1..=40 {
+            for a in 1..=40 {
+                for h in 1..=40 {
+                    let l = Layers {
+                        shield: f64::from(s * 25), armor: f64::from(a * 25), hull: f64::from(h * 25), ..layers
+                    };
+                    assert_eq!(hit(&l, l.shield + 2.0 * l.armor + l.hull).hull, l.hull);
+                }
+            }
+        }
     }
 
     #[test]

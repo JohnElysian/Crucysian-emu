@@ -34,7 +34,8 @@ enum Action {
     Bind,
     Items(Option<u64>),
     Stations,
-    /// The other owner views belong to corporation assets and Industry.
+    Blueprints(Option<i64>),
+    /// Corporation assets are outside the selected personal inventory.
     Unavailable,
 }
 
@@ -42,14 +43,16 @@ pub struct AssetService {
     storage: Storage,
     index: Arc<ItemIndex>,
     descriptor: Arc<InventoryDescriptorService>,
+    factory: Arc<crate::manufacturing::Manufacturing>,
     strings: Arc<[Vec<u8>]>,
     limits: Limits,
 }
 impl AssetService {
-    pub fn new(
+    pub(crate) fn new(
         storage: Storage,
         index: Arc<ItemIndex>,
         descriptor: Arc<InventoryDescriptorService>,
+        factory: Arc<crate::manufacturing::Manufacturing>,
         strings: Arc<[Vec<u8>]>,
         limits: Limits,
     ) -> Result<Self> {
@@ -61,6 +64,7 @@ impl AssetService {
             storage,
             index,
             descriptor,
+            factory,
             strings,
             limits,
         })
@@ -104,13 +108,23 @@ impl AssetService {
                     Action::Items(Some(u64::try_from(integer(g, args[0])?)?))
                 }
                 b"ListStations" if args.len() == 2 => {
-                    if truth(g, args[0])? || truth(g, args[1])? {
+                    if truth(g, args[1])? {
                         Action::Unavailable
+                    } else if truth(g, args[0])? {
+                        Action::Blueprints(None)
                     } else {
                         Action::Stations
                     }
                 }
-                b"ListStationBlueprintItems" => Action::Unavailable,
+                b"ListStationBlueprintItems" if args.len() == 3 => {
+                    let station = integer(g, args[0])?;
+                    if station != integer(g, args[1])? || truth(g, args[2])?
+                        || !(MIN_STATION..MAX_STATION).contains(&station) {
+                        Action::Unavailable
+                    } else {
+                        Action::Blueprints(Some(station))
+                    }
+                }
                 _ => bail!("unsupported assets method"),
             },
         )
@@ -130,6 +144,7 @@ impl AssetService {
                 nodes: vec![Value::None],
             })),
             Action::Unavailable => ServiceReply::public_error(PublicError::Unavailable),
+            Action::Blueprints(station) => self.factory.prints(binding.context.profile(), station).await?,
             Action::Items(station) => match self
                 .index
                 .read_consistent(owner, || self.rows(owner, station))

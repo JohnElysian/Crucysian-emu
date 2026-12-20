@@ -58,18 +58,18 @@ pub(crate) trait ProfileSink: Send + Sync {
     fn scan_cargo(&self, character: u64, ship: u64);
     /// Keep the place a container was towed to.
     fn move_container(&self, container: u64, system: u64, position: crucysian_simulation::destiny::Vector);
-    /// An unused item ID, for a wreck with loot in it.
-    fn item_id(&self) -> Option<u64>;
-    /// Record a kill's bounty on the writer; false when it cannot be queued now.
-    fn record_bounty(&self, kill: crucysian_storage::npc_bounties::BountyKill) -> bool;
+    /// Send the result only after commit. A dropped sender asks the owner to retry.
+    fn persist(
+        &self,
+        operation: [u8; 16],
+        event: Arc<crucysian_storage::space_events::SpaceEvent>,
+        done: tokio::sync::oneshot::Sender<super::EventAck>,
+    );
     /// Take a burnt-out module offline.
     fn burn_out(&self, module: super::heat::BurntOut);
     /// Use a repair's paste; `ModuleRepaired` comes back. False when it cannot be queued
     /// now.
     fn repair_module(&self, repair: crucysian_storage::module_repair::ModuleRepair) -> bool;
-    /// Take a crime's loss on the writer; `SecurityChanged` or `StandingChanged` comes back.
-    /// False when it cannot be queued now.
-    fn record_security_loss(&self, loss: crucysian_storage::character_histories::SecurityLoss) -> bool;
     /// Search a ship for contraband, and punish a smuggler; `Smuggling` comes back for one
     /// who will not hand it over.
     fn search_ship(&self, search: crucysian_storage::customs::CustomsSearch);

@@ -338,6 +338,7 @@ fn parse_agent(fields: &[NormalizedCell<'_>]) -> Result<Option<Agent>> {
 }
 
 pub struct AgentService {
+    missions: Option<Arc<crate::missions::Missions>>,
     storage: Storage,
     strings: Arc<[Vec<u8>]>,
     catalog: Arc<AgentCatalog>,
@@ -384,11 +385,15 @@ impl AgentService {
         encode_legacy(&g, self.limits)?;
         Ok(g)
     }
-    /// What a bound agent answers. Missions arrive with space, so every agent has a
-    /// conversation but no work to offer: the client shows that without complaint
-    /// (00310:345-374, 700-760).
-    fn agent_method(&self, agent: u64, method: &[u8]) -> Result<Option<Graph>> {
+    /// Direct calls and nested moniker calls share the same assignment authority.
+    /// Other divisions keep their existing no-work response (00310:345–374).
+    async fn agent_method(&self, session:&LoginSession, agent: u64, method: &[u8], args:crate::wire::Args) -> Result<Option<Graph>> {
         use crate::wire::Out;
+        if let Some(missions)=&self.missions
+            && let Ok(id)=u32::try_from(agent)
+            && let Some(result)=missions.invoke(session,&self.catalog,id,method,&args).await? {
+            return Ok(Some(result));
+        }
         let value = match method {
             b"GetInfoServiceDetails" => return self.info_details(agent).map(Some),
             b"DoAction" => {
@@ -438,7 +443,7 @@ impl AgentService {
         Ok(Some(value.graph(self.limits)?))
     }
     /// Target `Moniker('agentMgr', agentID)` (00767:154).
-    fn moniker(
+    async fn moniker(
         &self,
         session: &LoginSession,
         request: &ServiceRequest,
@@ -466,7 +471,8 @@ impl AgentService {
         } else {
             let call = request.nested_call(args[1], &self.strings)?;
             let name = crate::bulk_service::ascii(call.graph(), call.method(), &self.strings)?;
-            match self.agent_method(agent, name)? {
+            let args=crate::wire::Args::read(call.graph(),call.args(),call.kwargs(),&self.strings)?;
+            match self.agent_method(session,agent, name,args).await? {
                 Some(graph) => graph,
                 None => return Ok(ServiceReply::public_error(PublicError::Unavailable)),
             }
@@ -534,7 +540,12 @@ impl AgentService {
             catalog,
             all,
             limits,
+            missions: None,
         })
+    }
+    pub(crate) fn with_missions(mut self,missions:Option<Arc<crate::missions::Missions>>)->Self{
+        self.missions=missions;
+        self
     }
     /// Optional bounded, blocking preparation diagnostics. This serializes the
     /// immutable reply and reports counts only; it exposes no NPC records.
@@ -594,7 +605,7 @@ impl ServiceHandler for AgentService {
         Box::pin(async move {
             let method = crate::bulk_service::ascii(request.graph(), request.method(), &self.strings)?;
             if matches!(method, b"MachoResolveObject" | b"MachoBindObject") {
-                return self.moniker(session, request, method);
+                return self.moniker(session, request, method).await;
             }
             Ok(match self.execute(session, request) {
                 Ok(graph) => ServiceReply::graph(graph),
@@ -606,7 +617,7 @@ impl ServiceHandler for AgentService {
 impl BoundService for AgentService {
     fn call_bound<'a>(
         &'a self,
-        _: &'a LoginSession,
+        session: &'a LoginSession,
         binding: &'a SessionBinding,
         request: &'a ObjectRequest,
     ) -> ReplyFuture<'a> {
@@ -615,7 +626,8 @@ impl BoundService for AgentService {
                 bail!("wrong service for bound agent capability");
             };
             let name = crate::bulk_service::ascii(request.graph(), request.method(), &self.strings)?;
-            Ok(match self.agent_method(binding.agent_id, name)? {
+            let args=crate::wire::Args::read(request.graph(),request.args(),request.kwargs(),&self.strings)?;
+            Ok(match self.agent_method(session,binding.agent_id, name,args).await? {
                 Some(graph) => ServiceReply::graph(Arc::new(graph)),
                 None => ServiceReply::public_error(PublicError::Unavailable),
             })

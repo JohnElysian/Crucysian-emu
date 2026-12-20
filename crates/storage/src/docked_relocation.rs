@@ -63,7 +63,8 @@ pub enum RelocationPreview {
     Ready {
         profile: super::CharacterStateSnapshot,
         /// The settled skills, when settlement had anything to look at (a skill
-        /// in training or a delivered frontier); None when nothing trains.
+        /// in training or a delivered frontier). A move requiring only a
+        /// deadline can also return None when nothing needs settlement.
         skills: Option<skills::SkillSnapshot>,
     },
 }
@@ -134,7 +135,18 @@ pub(super) fn migrate_runtime_guard(tx: &Transaction<'_>) -> Result<()> {
 
 /// Built after every receipt table it names, `space_tr_receipts` last.
 const RUNTIME_GUARD_SCHEMA: &str = r#"
-      CREATE TRIGGER runtime_monotonic BEFORE UPDATE ON character_runtime WHEN NEW.character_id<>OLD.character_id OR NEW.context_revision<OLD.context_revision OR NEW.data_revision<OLD.data_revision OR typeof(NEW.context_revision)<>'integer' OR typeof(NEW.data_revision)<>'integer' OR NEW.context_valid>OLD.context_valid OR (NEW.context_valid<>OLD.context_valid AND (NEW.context_revision<=OLD.context_revision OR NEW.data_revision<=OLD.data_revision))
+      CREATE TRIGGER runtime_monotonic BEFORE UPDATE ON character_runtime WHEN NEW.character_id<>OLD.character_id OR NEW.context_revision<OLD.context_revision OR NEW.data_revision<OLD.data_revision OR typeof(NEW.context_revision)<>'integer' OR typeof(NEW.data_revision)<>'integer'
+       OR (NEW.context_valid>OLD.context_valid AND NOT EXISTS(
+            SELECT 1 FROM character_termination_contexts t
+            JOIN characters c ON c.id=t.character_id AND c.account_id=t.account_id
+            JOIN items i ON i.id=OLD.active_ship_id JOIN item_metadata m ON m.item_id=i.id
+            WHERE t.character_id=OLD.character_id AND t.context_revision=OLD.context_revision
+              AND c.delete_prepare_time IS NULL AND NEW.context_revision=OLD.context_revision+1
+              AND NOT EXISTS(SELECT 1 FROM character_terminations WHERE character_id=c.id)
+              AND i.owner_id=c.id AND i.location_id=coalesce(OLD.station_id,OLD.solar_system_id)
+              AND i.quantity=1 AND m.encoded_singleton=1
+              AND (m.flag_id=CASE WHEN OLD.station_id IS NULL THEN 0 ELSE 4 END OR (m.flag_id=0 AND i.type_id=670))))
+       OR (NEW.context_valid<>OLD.context_valid AND (NEW.context_revision<=OLD.context_revision OR NEW.data_revision<=OLD.data_revision))
        OR ((NEW.station_id IS NOT OLD.station_id OR NEW.solar_system_id<>OLD.solar_system_id OR NEW.constellation_id<>OLD.constellation_id OR NEW.region_id<>OLD.region_id) AND NOT EXISTS(SELECT 1 FROM pod_loss_receipts x JOIN items i ON i.id=x.new_ship_id JOIN item_metadata m ON m.item_id=i.id WHERE x.character_id=OLD.character_id AND x.old_ship_id=OLD.active_ship_id AND x.new_ship_id=NEW.active_ship_id AND OLD.station_id IS NULL AND x.old_system=OLD.solar_system_id AND x.new_station=NEW.station_id AND x.new_system=NEW.solar_system_id AND x.new_constellation=NEW.constellation_id AND x.new_region=NEW.region_id AND OLD.context_valid=1 AND NEW.context_valid=1 AND x.old_context=OLD.context_revision AND x.new_context=NEW.context_revision AND NEW.context_revision=OLD.context_revision+1 AND x.new_data=NEW.data_revision AND NEW.data_revision>OLD.data_revision AND i.owner_id=OLD.character_id AND i.location_id=NEW.station_id AND i.type_id=670 AND i.quantity=1 AND m.flag_id=4 AND m.encoded_singleton=1) AND (NEW.active_ship_id<>OLD.active_ship_id OR OLD.context_valid<>1 OR NEW.context_valid<>1 OR NEW.context_revision<>OLD.context_revision+1 OR NEW.data_revision<=OLD.data_revision OR NOT EXISTS(SELECT 1 FROM docked_relocation_receipts x JOIN items i ON i.id=x.ship_id JOIN item_metadata m ON m.item_id=i.id WHERE x.character_id=OLD.character_id AND x.ship_id=OLD.active_ship_id AND x.old_station=OLD.station_id AND x.new_station=NEW.station_id AND x.new_system=NEW.solar_system_id AND x.new_constellation=NEW.constellation_id AND x.new_region=NEW.region_id AND x.old_context=OLD.context_revision AND x.new_context=NEW.context_revision AND x.new_data=NEW.data_revision AND i.owner_id=OLD.character_id AND i.location_id=NEW.station_id AND i.quantity=1 AND (m.flag_id=4 OR (m.flag_id=0 AND i.type_id=670)) AND m.encoded_singleton=1) AND NOT EXISTS(SELECT 1 FROM space_transition_receipts x JOIN items i ON i.id=x.ship_id JOIN item_metadata m ON m.item_id=i.id WHERE x.character_id=OLD.character_id AND x.ship_id=OLD.active_ship_id AND x.old_station IS OLD.station_id AND x.new_station IS NEW.station_id AND (x.old_station IS NULL)<>(x.new_station IS NULL) AND x.solar_system_id=OLD.solar_system_id AND NEW.solar_system_id=OLD.solar_system_id AND NEW.constellation_id=OLD.constellation_id AND NEW.region_id=OLD.region_id AND x.old_context=OLD.context_revision AND x.new_context=NEW.context_revision AND x.new_data=NEW.data_revision AND i.owner_id=OLD.character_id AND i.location_id=coalesce(NEW.station_id,NEW.solar_system_id) AND i.quantity=1 AND m.flag_id=(CASE WHEN NEW.station_id IS NULL THEN 0 ELSE 4 END) AND m.encoded_singleton=1) AND NOT EXISTS(
             SELECT 1 FROM space_tr_receipts x JOIN items i ON i.id=x.ship_id
                 JOIN item_metadata m ON m.item_id=i.id
@@ -551,9 +563,14 @@ impl Storage {
             let before=characters::snapshot_in_transaction(tx,id(request.account_id)?,character)?;
             if before.context_revision!=request.expected_context_revision||before.data_revision!=request.expected_data_revision||before.station_id==Some(request.destination.station_id)||request.at_sim_time<=0{return Err(Error::Conflict("relocation context changed or destination unchanged"));}
             if destination(tx,request.destination.system_id)?!=request.destination {return Err(Error::Conflict("relocation map changed"));}
-            context_change_preview(tx,skill_request,&rules,evaluator.clone(),before,on)
+            context_change_preview(tx,skill_request,&rules,evaluator.clone(),before,on,SkillView::Snapshot)
         })
     }
+}
+
+pub(super) enum SkillView {
+    Snapshot,
+    Deadline,
 }
 
 /// The checks and skill settlement every context change (a docked relocation, an
@@ -566,11 +583,12 @@ pub(super) fn context_change_preview(
     evaluator: Option<Arc<dyn super::dogma::DogmaTransitionEvaluator>>,
     before: super::CharacterStateSnapshot,
     on: skills::Settlement,
+    view: SkillView,
 ) -> Result<Option<RelocationPreview>> {
     let request = skill_request;
     let character = id(request.character_id)?;
             super::reprocessing::require_no_incomplete_reprocessing(tx,character)?;
-            let busy:bool=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM inventory_trash_chunks c WHERE c.server_nonce=p.server_nonce)<p.chunk_count)")?.query_row([character],|r|r.get(0))?;
+            let busy:bool=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_pending WHERE character_id=?1)")?.query_row([character],|r|r.get(0))?;
             if busy{return Err(Error::Conflict("pending inventory transition"));}
             // Settlement acts only on training, and only after any pending frontier is
             // delivered: with neither, reading every skill would settle and report nothing.
@@ -579,6 +597,21 @@ pub(super) fn context_change_preview(
                 let last:i64=tx.prepare_cached("SELECT last_settled FROM character_skill_state WHERE character_id=?1")?.query_row([character],|r|r.get(0))?;
                 if last>id(request.now_filetime)?{return Err(Error::Conflict("skill settlement advanced"));}
                 return Ok(Some(RelocationPreview::Ready{profile:before,skills:None}));
+            }
+            // A normal flight change exposes no fractional SP. Rehearse
+            // only what could change a level before allowing the move.
+            // A due completion/booster still goes through the writer and
+            // the existing ordered notification barrier.
+            if !pending && on == skills::Settlement::Read && matches!(view, SkillView::Deadline) {
+                let last: i64 = tx.prepare_cached("SELECT last_settled FROM character_skill_state WHERE character_id=?1")?
+                    .query_row([character], |r| r.get(0))?;
+                if last > id(request.now_filetime)? {
+                    return Err(Error::Conflict("skill settlement advanced"));
+                }
+                return Ok(match skills::training_wake(tx, request, rules, evaluator.as_ref())? {
+                    skills::TrainingWake::Idle(_) => Some(RelocationPreview::Ready { profile: before, skills: None }),
+                    skills::TrainingWake::Settle => None,
+                });
             }
             let Some((settled,pending))=preview_skill_settlement_on(tx,skill_request,rules,evaluator,on)? else {return Ok(None)};
             if pending {let data_revision=characters::snapshot_in_transaction(tx,id(request.account_id)?,character)?.data_revision;return Ok(Some(RelocationPreview::SettlementPending{snapshot:settled,data_revision}));}
@@ -610,7 +643,7 @@ impl Storage {
             let before=characters::snapshot_in_transaction(&tx,account,character)?;
             if before!=expected||before.context_revision!=request.expected_context_revision||before.station_id==Some(request.destination.station_id)||destination(&tx,request.destination.system_id)?!=request.destination{return Err(Error::Conflict("relocation snapshot changed"));}
             super::reprocessing::require_no_incomplete_reprocessing(&tx,character)?;
-            let blocked:bool=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM dogma_transition_outbox WHERE character_id=?1 AND delivered=0) OR EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM inventory_trash_chunks c WHERE c.server_nonce=p.server_nonce)<p.chunk_count)")?.query_row([character],|r|r.get(0))?;
+            let blocked:bool=tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM dogma_transition_outbox WHERE character_id=?1 AND delivered=0) OR EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_pending WHERE character_id=?1)")?.query_row([character],|r|r.get(0))?;
             if blocked{return Err(Error::PendingDogmaTransition);}
             // The move leaves every skill as it is; the publication needs only when
             // settlement next has work (a training end or booster expiry), and

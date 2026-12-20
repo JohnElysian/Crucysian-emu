@@ -2,7 +2,8 @@
 //! joins and departure share this path; they supply their own admission policy.
 use crate::{
     bindings::SelectedContext, blocking_work::BlockingWork,
-    character_control::PendingCharacterSwitch,
+    character_control::{PendingCharacterSwitch, StationPresenceBusy},
+    docked_services::StationGuest,
     bound_objects::PendingBoundBatch,
     bindings::SessionBinding,
     character_session_notification::{attribute_change_graph, AttributeChange},
@@ -28,7 +29,18 @@ enum MembershipAction {
     Found { destination:u64, fields:crucysian_storage::player_corporations::NewCorporation },
 }
 
+fn guest(character_id: u64, membership: &CurrentMembership) -> StationGuest {
+    StationGuest {
+        character_id,
+        corporation_id: membership.corporation_id,
+        alliance_id: membership.affiliation.alliance_id,
+        war_faction_id: membership.affiliation.war_faction_id,
+    }
+}
+
 pub(crate) struct CorporationTransitions {
+    chat: Arc<crate::chat::ChatAuthority>,
+    space: std::sync::OnceLock<std::sync::Weak<crate::space::SpaceService>>,
     storage: Storage,
     work: BlockingWork,
     hub: Arc<OutboundHub>,
@@ -41,8 +53,22 @@ impl CorporationTransitions {
     pub(crate) fn new(storage: Storage, work: BlockingWork, hub: Arc<OutboundHub>,
         updates: Arc<dyn SkillUpdateWake>, limits: Limits,
         descriptor:Arc<crate::inventory_descriptor::InventoryDescriptorService>,
-        types:Arc<crate::static_catalog::InventoryTypeCatalog>) -> Self {
-        Self { storage, work, hub, updates, limits, descriptor, types }
+        types:Arc<crate::static_catalog::InventoryTypeCatalog>,
+        chat: Arc<crate::chat::ChatAuthority>) -> Self {
+        Self { storage, work, hub, updates, limits, descriptor, types, chat, space: Default::default() }
+    }
+    pub(crate) fn install_space(&self, space: &Arc<crate::space::SpaceService>) -> Result<()> {
+        self.space.set(Arc::downgrade(space))
+            .map_err(|_| anyhow::anyhow!("membership space installed twice"))
+    }
+    async fn refresh(
+        &self, identity: OutboundIdentity, previous: u64,
+        selected: &crucysian_storage::CharacterStateSnapshot, guest: StationGuest, roles: u64,
+    ) -> Result<()> {
+        if selected.is_in_space() && let Some(space) = self.space.get().and_then(std::sync::Weak::upgrade) {
+            space.change_membership(selected, previous, guest).await?;
+        }
+        self.chat.change_membership(identity, selected, guest, roles)
     }
     /// Destination and response are server-authorized, never a client-chosen
     /// replacement profile. All fallible response preparation precedes SQL commit.
@@ -104,14 +130,15 @@ impl CorporationTransitions {
             context_revision: current.context_revision };
         let barrier = self.hub.begin_selected_transition(identity, old)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let version = self.hub.capacity_revision();
-            if barrier.try_seal()? { break; }
-            if tokio::time::timeout_at(deadline, self.hub.wait_capacity_change(version)).await.is_err() {
+        if !barrier.seal_by(deadline).await? {
+            return Ok(ServiceReply::public_error(PublicError::Busy));
+        }
+        let control = match session.character_control().begin_ship_switch(&selected) {
+            Err(error) if error.is::<StationPresenceBusy>() => {
                 return Ok(ServiceReply::public_error(PublicError::Busy));
             }
-        }
-        let control = session.character_control().begin_ship_switch(&selected)?;
+            result => result?,
+        };
         let mut operation = [0u8; 16];
         getrandom::fill(&mut operation)?;
         let request = MembershipRequest {
@@ -156,6 +183,7 @@ impl CorporationTransitions {
                 } else {None};
                 let references=bound.as_ref().map(|b|b.references().map(|(id,n)|(id.to_string(),n)).collect()).unwrap_or_default();
                 Ok(MembershipPublication { control, barrier: Some(barrier), hub, wake: Some(wake),
+                    guest: guest(profile.character_id, membership), roles: membership.roles.roles,
                     bound, references, item_publication,
                     identity, old, new: SelectedIdentity { character_id: profile.character_id,
                         context_revision: profile.context_revision }, response,
@@ -202,6 +230,7 @@ impl CorporationTransitions {
         });
         let mut publication = execution.prepared;
         publication.guard = Some(execution.publication);
+        self.refresh(identity, old.context_revision, &execution.profile, publication.guest, publication.roles).await?;
         let references=publication.references.clone();
         let mut reply=ServiceReply::session_transition(Arc::clone(&publication.response),
             Arc::clone(&publication.notification), Box::new(publication));
@@ -226,13 +255,25 @@ impl CorporationTransitions {
         let original = changes.clone();
         let storage = self.storage.clone();
         let expected = Arc::clone(&selected);
-        let current = self
-            .work
-            .submit_when_available(move || {
-                storage.character_state_snapshot(expected.account_id, expected.character_id)
-            })
-            .await?
-            .await??;
+        // Fence one canonical snapshot and its membership through the ordered
+        // write. A second update during contention will be coalesced on retry.
+        let read = self.work.submit_when_available(move || -> crucysian_storage::Result<_> {
+            let (current, guard) = storage.reserve_character_publication(expected.account_id, expected.character_id)?;
+            let current = Arc::new(current);
+            let membership = storage.station_presence_memberships(vec![Arc::clone(&current)])?
+                .pop().ok_or(crucysian_storage::Error::Invalid("missing membership"))?;
+            Ok((current, membership, guard))
+        }).await?.await?;
+        let (current, membership, guard) = match read {
+            Err(crucysian_storage::Error::PublicationBusy
+                | crucysian_storage::Error::Conflict("too many character publications")
+                | crucysian_storage::Error::Conflict("station presence snapshot changed")) => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                return Ok(Some(ExternalChange::Retry(original)));
+            }
+            other => other?,
+        };
+        let guest = guest(current.character_id, &membership);
         let visible: Vec<AttributeChange> =
             changes.into_iter().filter(|change| change.1 != change.2).collect();
         let notification = if visible.is_empty() {
@@ -247,10 +288,12 @@ impl CorporationTransitions {
                 self.limits,
             )?)
         };
+        let identity = session.outbound_identity();
         if current.context_revision == selected.context_revision {
+            ensure!(same_inventory_context(&selected, &current), "membership scope changed");
+            self.refresh(identity, selected.context_revision, &current, guest, membership.roles.roles).await?;
             return Ok(Some(ExternalChange::Apply(notification, Box::new(NothingToCommit))));
         }
-        let identity = session.outbound_identity();
         let old = SelectedIdentity {
             character_id: selected.character_id,
             context_revision: selected.context_revision,
@@ -261,26 +304,32 @@ impl CorporationTransitions {
         };
         let barrier = self.hub.begin_selected_transition(identity, old)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let version = self.hub.capacity_revision();
-            if barrier.try_seal()? {
-                break;
-            }
-            if tokio::time::timeout_at(deadline, self.hub.wait_capacity_change(version))
-                .await
-                .is_err()
-            {
-                // Dropping the barrier releases held traffic; the change is retried later.
+        if !barrier.seal_by(deadline).await? {
+            // Dropping the barrier releases held traffic; the change is retried later.
+            return Ok(Some(ExternalChange::Retry(original)));
+        }
+        let handle = session.character_control();
+        let station = handle.presence_changes();
+        let revision = station.revision();
+        let mut control = match handle.begin_ship_switch(&selected) {
+            Err(error) if error.is::<StationPresenceBusy>() => {
+                // The handoff may need this recipient. Unseal before waiting,
+                // and let the session keep draining its outbound traffic.
+                drop(barrier);
+                let _ = tokio::time::timeout(Duration::from_millis(250), station.wait(revision)).await;
                 return Ok(Some(ExternalChange::Retry(original)));
             }
-        }
-        let mut control = session.character_control().begin_ship_switch(&selected)?;
-        control.set_external_profile(Arc::new(current))?;
+            result => result?,
+        };
+        control.set_external_profile(Arc::clone(&current))?;
         let wake = self.updates.reserve_retarget(identity, new)?;
+        self.refresh(identity, old.context_revision, &current, guest, membership.roles.roles).await?;
         Ok(Some(ExternalChange::Apply(
             notification,
             Box::new(ExternalPublication {
                 control,
+                guest,
+                _guard: guard,
                 barrier: Some(barrier),
                 hub: Arc::clone(&self.hub),
                 wake: Some(wake),
@@ -296,7 +345,7 @@ impl CorporationTransitions {
 pub(crate) enum ExternalChange {
     /// Write the notification, if any, then commit.
     Apply(Option<Graph>, Box<dyn ReplyCommit>),
-    /// The session's queue did not drain in time: restore these changes and retry
+    /// The queue or station gate was busy. Restore these changes and retry
     /// at the next idle point. The session stays up.
     Retry(Vec<AttributeChange>),
 }
@@ -306,6 +355,8 @@ impl ReplyCommit for NothingToCommit {
 }
 struct ExternalPublication {
     control: PendingCharacterSwitch,
+    guest: StationGuest,
+    _guard: CharacterPublicationGuard,
     barrier: Option<SelectedTransition>,
     hub: Arc<OutboundHub>,
     wake: Option<Box<dyn ReplyCommit>>,
@@ -316,7 +367,7 @@ struct ExternalPublication {
 }
 impl ReplyCommit for ExternalPublication {
     fn commit(mut self: Box<Self>) {
-        if self.control.commit_switch().is_ok()
+        if self.control.commit_membership(self.guest).is_ok()
             && self.barrier.take().is_some_and(|barrier| barrier.commit(self.new).is_ok())
         {
             if let Some(wake) = self.wake.take() {
@@ -363,6 +414,8 @@ fn session_changes(before: &MembershipBefore, after: &CurrentMembership, station
 }
 struct MembershipPublication {
     control: PendingCharacterSwitch,
+    guest: StationGuest,
+    roles: u64,
     barrier: Option<SelectedTransition>,
     hub: Arc<OutboundHub>,
     wake: Option<Box<dyn ReplyCommit>>,
@@ -386,7 +439,7 @@ impl TransitionPublication for MembershipPublication {
 }
 impl ReplyCommit for MembershipPublication {
     fn commit(mut self: Box<Self>) {
-        if self.control.commit_switch().is_ok()
+        if self.control.commit_membership(self.guest).is_ok()
             && self.barrier.take().is_some_and(|barrier| barrier.commit(self.new).is_ok()) {
             if let Some(bound)=self.bound.take() {Box::new(bound).commit();}
             if let Some(wake) = self.wake.take() { wake.commit(); }

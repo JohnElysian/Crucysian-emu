@@ -178,16 +178,23 @@ impl SpaceService {
             .await
     }
 
-    async fn prepare_tr_departure(
+    pub(super) async fn prepare_tr_departure(
         &self,
         system: u64,
         ship: u64,
     ) -> Result<std::result::Result<super::ShipEntry, JumpRefusal>> {
         let space = self.self_arc()?;
         let requested_at = self.clock.now()?;
-        self.work
-            .submit(move || space.begin_transfer(system, ship, None, requested_at))?
-            .await?
+        let prepare = || {
+            let space = Arc::clone(&space);
+            self.work.submit(move || space.begin_transfer(system, ship, None, requested_at))
+        };
+        let result = prepare()?.await??;
+        if let Err(JumpRefusal::Settling(wait)) = result {
+            tokio::time::sleep(wait).await;
+            return prepare()?.await?;
+        }
+        Ok(result)
     }
 }
 

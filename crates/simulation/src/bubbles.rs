@@ -14,7 +14,8 @@
 //! (celestials) hold boxes but are never in a bubble's lists (`Thunkers.cpp:2012,
 //! 2251, 2318`). Bubble ids are internal and never sent.
 use crate::partition::{self, Key};
-use std::collections::{BTreeSet, HashMap};
+use crate::GridMap;
+use std::collections::BTreeSet;
 
 /// The width of a top-level partition box.
 pub const TOP_BOX_WIDTH: f64 = partition::width(0);
@@ -32,6 +33,7 @@ struct TopBox {
     occupants: u32,
 }
 struct Placement {
+    spot: partition::Spot,
     boxes: Vec<Key>,
     bubble: u64,
     global: bool,
@@ -46,9 +48,9 @@ pub struct Transition {
 
 #[derive(Default)]
 pub struct Bubbles {
-    boxes: HashMap<Key, TopBox>,
-    placed: HashMap<i64, Placement>,
-    members: HashMap<u64, BTreeSet<i64>>,
+    boxes: GridMap<Key, TopBox>,
+    placed: GridMap<i64, Placement>,
+    members: GridMap<u64, BTreeSet<i64>>,
     next: u64,
     transitions: Vec<Transition>,
 }
@@ -70,13 +72,14 @@ impl Bubbles {
     }
     /// Place (or re-place) a ball after it was added or moved.
     pub fn insert(&mut self, ball: i64, position: [f64; 3], radius: f64, global: bool) {
-        let keys = partition::Spot::at(0, position, radius).keys();
-        let centre = keys[0];
+        let spot = partition::Spot::at(0, position, radius);
         if let Some(p) = self.placed.get(&ball)
-            && p.boxes == keys
+            && p.spot == spot
         {
             return; // the same configuration (InsertBallInBoxes' early return)
         }
+        let keys = spot.keys();
+        let centre = keys[0];
         let mut bubble = self.boxes.get(&centre).and_then(|b| b.bubble);
         if bubble.is_none() {
             // The ball leaves its old boxes before the neighbour search.
@@ -94,7 +97,7 @@ impl Bubbles {
         }
         self.boxes.entry(centre).or_default().bubble = Some(bubble);
         let old = self.placed.get(&ball).map(|p| p.bubble);
-        self.placed.insert(ball, Placement { boxes: keys, bubble, global });
+        self.placed.insert(ball, Placement { spot, boxes: keys, bubble, global });
         if old != Some(bubble) && !global {
             if let Some(old) = old {
                 self.leave_members(old, ball);

@@ -346,19 +346,10 @@ impl DockedRelocationService {
             Ok(v) => v,
             Err(_) => return Ok(busy(&selected, "its selected stream could not start a relocation")),
         };
-        loop {
-            let revision = self.hub.capacity_revision();
-            match barrier.try_seal() {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(_) => return Ok(busy(&selected, "its selected stream could not be sealed")),
-            }
-            if tokio::time::timeout_at(deadline, self.hub.wait_capacity_change(revision))
-                .await
-                .is_err()
-            {
-                return Ok(busy(&selected, "timed out sealing its selected stream"));
-            }
+        match barrier.seal_by(deadline).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(busy(&selected, "timed out sealing its selected stream")),
+            Err(_) => return Ok(busy(&selected, "its selected stream could not be sealed")),
         }
         let destination_station = request.destination_station();
         let ship_only = matches!(request, Request::Loss { request: LossRequest { kind: LossKind::Ship { .. }, .. }, .. });
@@ -381,7 +372,8 @@ impl DockedRelocationService {
         };
         let operation = match request {
             Request::Loss { request, .. } => request.operation,
-            _ => {
+            Request::Space { request, .. } => travel_operation(request.now_filetime)?,
+            Request::Relocate(_) => {
                 let mut operation = [0; 16];
                 getrandom::fill(&mut operation)?;
                 operation
@@ -405,7 +397,7 @@ impl DockedRelocationService {
         let client = session.client_id();
         let proxy = session.proxy_node_id();
         timer.mark("seal");
-        let (mut publication, barrier, timer) = self.work.submit(move || -> Result<_> {
+        let outcome = self.work.submit(move || -> Result<_> {
             let guests = gate.as_ref().map(|gate| prepare_relocation_guests(&storage, &hub, gate, &before, destination_station, limits)).transpose()?;
             timer.mark("guests");
             let mut step = step;
@@ -446,7 +438,9 @@ impl DockedRelocationService {
                 });
                 let execution: RelocationExecution<_> = match request {
                     Request::Relocate(r) => storage.commit_docked_relocation(r, before, operation, prepare)?,
-                    Request::Space { request, .. } => storage.commit_space_transition(request, before, operation, checkpoint, prepare)?,
+                    Request::Space { request, .. } => storage
+                        .commit_space_transition(request, before, operation, checkpoint, prepare)
+                        .map_err(space_commit_error)?,
                     Request::Loss { request, .. } => {
                         let report = report.unwrap_or_default();
                         let loss = storage.commit_combat_loss(request, report, checkpoint, rules_for_loss, dogma.combat_loss_planner(), drops_for(operation), prepare)?;
@@ -481,11 +475,9 @@ impl DockedRelocationService {
             if !refreshed {
                 dogma.relocated(&moved_from, &prepared.profile);
             }
-            if prepared.profile.is_docked() {
-                let prime = dogma.ship_prime_event(&prepared.profile, prepared.dogma_input.as_ref())
-                    .map_err(|error| anyhow::anyhow!("station ship prime failed: {error}"))?;
-                prepared.prime = Some(prime);
-            }
+            // Once a dock commits, retire the old seat even if rendering
+            // the station's ship state will fail. Otherwise a reconnect
+            // can undock an item that still occupies its old ballpark.
             match step {
                 Some(Step::Space { after, .. }) => after(&prepared.profile, departure.as_mut().and_then(|departure| departure.seat.take()))?,
                 Some(Step::Loss { after, .. }) => {
@@ -496,9 +488,18 @@ impl DockedRelocationService {
                 }
                 None => {}
             }
+            if prepared.profile.is_docked() {
+                let prime = dogma.ship_prime_event(&prepared.profile, prepared.dogma_input.as_ref())
+                    .map_err(|error| anyhow::anyhow!("station ship prime failed: {error}"))?;
+                prepared.prime = Some(prime);
+            }
             timer.mark("prime");
             Ok((prepared, barrier, timer))
-        })?.await??;
+        })?.await?;
+        let (mut publication, barrier, timer) = match outcome {
+            Ok(ready) => ready,
+            Err(error) => return transition_error(&selected, error),
+        };
         timer.finish();
         publication.barrier = Some(barrier);
         let response = Arc::clone(&publication.response);
@@ -519,6 +520,19 @@ impl BoardingPublication for OfflineLoss {
     fn committed(&mut self) {}
 }
 
+/// A travel receipt is indexed three times (move, metadata and transition).
+/// Group new entries by the server's wall-clock second so a busy checkpoint
+/// touches nearby leaves in each index. Each move has 96 random bits even
+/// when a clock repeats or wraps. Execution order still uses the character's
+/// revision and all uniqueness checks remain in the committing transaction.
+fn travel_operation(now_filetime: u64) -> Result<[u8; 16]> {
+    let second = crucysian_domain::clock::unix_seconds(now_filetime) as u32;
+    let mut operation = [0; 16];
+    operation[..4].copy_from_slice(&second.to_be_bytes());
+    getrandom::fill(&mut operation[4..])?;
+    Ok(operation)
+}
+
 fn loss_debris<P>(loss: &CombatLoss<P>) -> LossDebris {
     LossDebris { container: loss.standing, empty: loss.dropped.is_empty() }
 }
@@ -529,6 +543,36 @@ fn drops_for(operation: [u8; 16]) -> impl FnMut(&LostItem) -> bool + Send + 'sta
         ^ u64::from_le_bytes(second.try_into().expect("eight bytes"));
     let mut rng = crucysian_simulation::combat::CombatRng::new(seed);
     move |_| rng.next_f64() < 0.5
+}
+
+// The writer compares the preview with the current pilot before changing
+// anything. Mark only that refusal at the call site. Later publication and
+// ballpark steps must never turn a committed move into a retryable reply.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct StaleSpaceSnapshot(crucysian_storage::Error);
+
+fn space_commit_error(error: crucysian_storage::Error) -> anyhow::Error {
+    match error {
+        crucysian_storage::Error::Conflict("space transition snapshot changed") => {
+            StaleSpaceSnapshot(error).into()
+        }
+        other => other.into(),
+    }
+}
+
+fn transition_error(
+    selected: &CharacterStateSnapshot,
+    error: anyhow::Error,
+) -> Result<ServiceReply> {
+    if let Some(&reason) = error.downcast_ref::<crate::space::system::DepartureRefusal>() {
+        return reason.reply();
+    }
+    if error.is::<StaleSpaceSnapshot>() || error.is::<crate::station_presence::StaleMovingGuest>() {
+        Ok(busy(selected, error))
+    } else {
+        Err(error)
+    }
 }
 
 /// A transition refused before it changed anything: the client shows "Server busy"
@@ -629,22 +673,30 @@ impl BoardingPublication for RelocationPublication {
 }
 impl ReplyCommit for RelocationPublication {
     fn commit(mut self: Box<Self>) {
+        // Each step is ordered. Log the first failed step only, without the
+        // pilot's identity, location or packet contents.
+        let delivered = |step: &'static str, ok: bool| {
+            if !ok {
+                eprintln!("relocation delivery failed at {step}");
+            }
+            ok
+        };
         let control = if self.guests.is_some() { self.control.commit_docked_relocation() } else { self.control.commit_switch() };
-        let success = control.is_ok()
-            && self
+        let success = delivered("selection", control.is_ok())
+            && delivered("outbound barrier", self
                 .barrier
                 .take()
-                .is_some_and(|barrier| barrier.commit(self.new).is_ok())
+                .is_some_and(|barrier| barrier.commit(self.new).is_ok()))
             // A docked arrival primes the station ship view; space has no prime.
-            && match self.prime.take() {
+            && delivered("station inventory", match self.prime.take() {
                 Some(prime) => self
                     .hub
                     .try_reserve_selected_at(self.identity, self.new, &[prime])
                     .map(|publication| publication.commit())
                     .is_ok(),
                 None => true,
-            }
-            && self
+            })
+            && delivered("training", self
                 .updates
                 .wake_training(
                     self.identity,
@@ -652,8 +704,8 @@ impl ReplyCommit for RelocationPublication {
                     self.new.character_id,
                     self.training_ends,
                 )
-                .is_ok()
-            && self.guests.as_mut().is_none_or(|guests| guests.finish().is_ok());
+                .is_ok())
+            && delivered("guest list", self.guests.as_mut().is_none_or(|guests| guests.finish().is_ok()));
         if success {
             self.done = true;
             if let Some(after) = self.after_change.take() { after.commit(); }
@@ -670,5 +722,95 @@ impl Drop for RelocationPublication {
             self.hub.close_selected_at(self.identity, self.old);
             self.hub.close_selected_at(self.identity, self.new);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service_registry::ReplyBody;
+    use crucysian_storage::Error;
+
+    #[test]
+    fn simultaneous_moves_have_distinct_keys_with_a_shared_time_prefix() -> Result<()> {
+        use crucysian_domain::clock::FILETIME_SECOND;
+        let before = (11_644_473_600 + 0x67ff_ffff) * FILETIME_SECOND;
+        let next = travel_operation(before + FILETIME_SECOND)?;
+        let mut ids = std::collections::HashSet::new();
+        for tick in 0..256 {
+            let id = travel_operation(before + tick)?;
+            assert!(id < next);
+            assert_eq!(&id[..4], &0x67ff_ffff_u32.to_be_bytes());
+            assert!(ids.insert(id));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_guest_is_retryable_only_at_the_precommit_membership_read() -> Result<()> {
+        use crate::station_presence::moving_guest_error;
+        let selected = crate::chat::tests::profile(91_000_001);
+        let stale = || Error::Conflict("station presence snapshot changed");
+        let reply = transition_error(&selected, moving_guest_error(stale()))?;
+        assert!(matches!(reply.body, ReplyBody::PublicError(PublicError::Busy)));
+        assert!(reply.session_change.is_none() && reply.commit.is_none());
+        for error in [
+            anyhow::Error::new(stale()),
+            moving_guest_error(Error::Conflict("station membership missing")),
+            moving_guest_error(Error::Invalid("station presence bounds")),
+        ] {
+            assert!(transition_error(&selected, error).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_departure_refused_by_the_park_is_not_a_committed_transition() -> Result<()> {
+        use crate::space::system::DepartureRefusal;
+        let selected = crate::chat::tests::profile(91_000_001);
+        for reason in [
+            DepartureRefusal::InWarp,
+            DepartureRefusal::Jumping,
+            DepartureRefusal::TooFar(3500.),
+            DepartureRefusal::Criminal(42),
+            DepartureRefusal::Cloaked,
+        ] {
+            let reply = transition_error(&selected, reason.into())?;
+            assert!(matches!(reply.body, ReplyBody::UserError(_)));
+            assert!(reply.session_change.is_none() && reply.commit.is_none());
+        }
+        let busy = transition_error(&selected, DepartureRefusal::Busy.into())?;
+        assert!(matches!(busy.body, ReplyBody::PublicError(PublicError::Busy)));
+        assert!(busy.session_change.is_none() && busy.commit.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_space_snapshot_is_busy_only_at_the_storage_commit_boundary() -> Result<()> {
+        let mut selected = crate::chat::tests::profile(91_000_001);
+        selected.station_id = None;
+        selected.ship_location_id = selected.solar_system_id;
+        let stale = || Error::Conflict("space transition snapshot changed");
+        let reply = transition_error(&selected, space_commit_error(stale()))?;
+        assert!(matches!(
+            reply.body,
+            ReplyBody::PublicError(PublicError::Busy)
+        ));
+        assert!(reply.session_change.is_none() && reply.commit.is_none());
+        // A later step is already committed. Even an identical error from it
+        // must keep the normal failure path, as must an unrelated conflict.
+        for error in [
+            anyhow::Error::new(stale()),
+            space_commit_error(Error::Conflict("departure combat context changed")),
+        ] {
+            let Err(error) = transition_error(&selected, error) else {
+                panic!("unexpected transition refusal")
+            };
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Conflict(_))
+            ));
+        }
+        Ok(())
     }
 }

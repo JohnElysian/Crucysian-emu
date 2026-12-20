@@ -440,17 +440,8 @@ impl ShipBoardingService {
             Ok(barrier) => barrier,
             Err(_) => return Ok(refused("a session transition is already in progress")),
         };
-        loop {
-            let revision = self.hub.capacity_revision();
-            if barrier.try_seal()? {
-                break;
-            }
-            if tokio::time::timeout_at(deadline, self.hub.wait_capacity_change(revision))
-                .await
-                .is_err()
-            {
-                return Ok(refused("the outbound stream could not be sealed in time"));
-            }
+        if !barrier.seal_by(deadline).await? {
+            return Ok(refused("the outbound stream could not be sealed in time"));
         }
         let control = match session.character_control().begin_ship_switch(&selected) {
             Ok(control) => control,

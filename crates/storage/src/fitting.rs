@@ -405,13 +405,8 @@ fn insert_fitted_state(tx: &Transaction<'_>, module: i64, ship: i64, character: 
     Ok(())
 }
 
-/// Civilian gun and miner on the four racial starting hulls. The item and slot
-/// IDs come from the target type and fitting catalogs. The creation caller
-/// grants them once, before publishing the new character.
-pub(super) fn initialize_rookie_fit(
-    tx: &Transaction<'_>, static_ids: &characters::StaticIdCheck, character: i64,
-    ship: i64, ship_type: u64, created: i64,
-) -> Result<()> {
+/// The four starter fits use the same target types at birth and on replacement.
+pub(super) fn rookie_fit(ship_type: u64) -> Option<[i64; 2]> {
     const REAPER: u64 = 588;
     const IMPAIROR: u64 = 596;
     const IBIS: u64 = 601;
@@ -426,9 +421,15 @@ pub(super) fn initialize_rookie_fit(
         IMPAIROR => CIVILIAN_PULSE_LASER,
         IBIS => CIVILIAN_RAILGUN,
         VELATOR => CIVILIAN_BLASTER,
-        _ => return Ok(()),
+        _ => return None,
     };
-    let modules = [gun, CIVILIAN_MINER];
+    Some([gun, CIVILIAN_MINER])
+}
+
+pub(super) fn initialize_rookie_fit(
+    tx: &Transaction<'_>, static_ids: &characters::StaticIdCheck, character: i64,
+    ship: i64, modules: [i64; 2], created: i64,
+) -> Result<()> {
     let items = characters::allocate_item_batch(tx, static_ids, modules.len())?;
     for ((module, item), flag) in modules.into_iter().zip(items).zip(flags::HIGH_SLOTS) {
         tx.prepare_cached("INSERT INTO items(id,type_id,owner_id,location_id,quantity) VALUES(?1,?2,?3,?4,1)")?

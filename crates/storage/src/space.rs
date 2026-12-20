@@ -14,6 +14,7 @@ use crucysian_domain::skills::SkillRules;
 use crucysian_domain::roles::{ROLE_ADMIN, RoleMask};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::sync::Arc;
+pub(crate) mod cost;
 
 /// Inventory flag of an item located directly in a solar system.
 pub const FLAG_IN_SPACE: u16 = 0;
@@ -221,6 +222,23 @@ impl SpaceMove {
             SpaceMove::Tr { .. } => "tr",
         }
     }
+}
+
+/// The move, its metadata and the transition each store this identifier
+/// both in their row and in a unique index. Keep all 128 bits, including
+/// the time prefix, in 22 ASCII digits. The alphabet follows SQLite's
+/// BINARY collation so adjacent travel times still land on nearby leaves.
+/// Old 32-digit hex suffixes are disjoint and remain directly joinable.
+fn travel_key(kind: &str, operation: [u8; 16]) -> String {
+    const DIGITS: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+    let mut key = String::with_capacity(kind.len() + 23);
+    key.push_str(kind);
+    key.push('_');
+    let bits = u128::from_be_bytes(operation);
+    for group in (0..22).rev() {
+        key.push(char::from(DIGITS[((bits >> (group * 6)) & 63) as usize]));
+    }
+    key
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -432,7 +450,7 @@ impl Storage {
             let character = id(request.character_id)?;
             let before = characters::snapshot_in_transaction(tx, id(request.account_id)?, character)?;
             check_request(tx, &request, &before)?;
-            context_change_preview(tx, skill_request, &rules, evaluator.clone(), before, on)
+            context_change_preview(tx, skill_request, &rules, evaluator.clone(), before, on, super::docked_relocation::SkillView::Deadline)
         })
     }
 
@@ -456,27 +474,34 @@ impl Storage {
             return Err(Error::Invalid("invalid space transition operation"));
         }
         let resources = self.publication_resources()?;
+        let measure = self.shared.measure_wal;
         let (profile, token, prepared, dogma_input) = self.call(move |conn| {
+            let mut cost = cost::Move::new(measure);
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (account, character) = (id(request.account_id)?, id(request.character_id)?);
             let before = characters::snapshot_in_transaction(&tx, account, character)?;
+            cost.mark(0);
             if before != expected {
                 return Err(Error::Conflict("space transition snapshot changed"));
             }
             let destination = check_request(&tx, &request, &before)?;
             super::reprocessing::require_no_incomplete_reprocessing(&tx, character)?;
-            let blocked: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM dogma_transition_outbox WHERE character_id=?1 AND delivered=0) OR EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM inventory_trash_chunks c WHERE c.server_nonce=p.server_nonce)<p.chunk_count)")?
+            let blocked: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM dogma_transition_outbox WHERE character_id=?1 AND delivered=0) OR EXISTS(SELECT 1 FROM development_bulk_operations p WHERE p.character_id=?1 AND (SELECT count(*) FROM development_bulk_chunks c WHERE c.parent_nonce=p.parent_nonce)<p.chunk_count) OR EXISTS(SELECT 1 FROM inventory_trash_pending WHERE character_id=?1)")?
                 .query_row([character], |r| r.get(0))?;
             if blocked {
                 return Err(Error::PendingDogmaTransition);
             }
+            cost.mark(1);
             if let Some(combat) = combat {
                 if combat.ship != before.ship_item_id || combat.character != before.character_id
-                    || !super::combat_checkpoint::persist_checkpoint(&tx, &combat, false, &mut Vec::new())? {
+                    || !super::combat_checkpoint::persist_checkpoint(
+                        &tx, &combat, super::combat_checkpoint::CheckpointPurpose::Relocation, &mut Vec::new(),
+                    )? {
                     return Err(Error::Conflict("departure combat context changed"));
                 }
             }
             let wake = skills::next_wake(&tx, character)?;
+            cost.mark(2);
             let ship = id(before.ship_item_id)?;
             let system = id(before.solar_system_id)?;
             let new_system = id(destination.system)?;
@@ -507,13 +532,12 @@ impl Storage {
             {
                 return Err(Error::Conflict("active ship moved"));
             }
-            tx.prepare_cached("UPDATE item_metadata SET flag_id=?2 WHERE item_id=?1")?
-                .execute(params![ship, i64::from(to_flag)])?;
-            let op = format!(
-                "{}_{}",
-                request.movement.name(),
-                operation.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            );
+            if from_flag != i64::from(to_flag) {
+                tx.prepare_cached("UPDATE item_metadata SET flag_id=?2 WHERE item_id=?1")?
+                    .execute(params![ship, i64::from(to_flag)])?;
+            }
+            cost.mark(3);
+            let op = travel_key(request.movement.name(), operation);
             tx.prepare_cached("INSERT INTO item_moves VALUES(?1,?2,?3,?4,?3,?5)")?
                 .execute(params![op, ship, character, from, to])?;
             tx.prepare_cached("INSERT INTO item_move_metadata VALUES(?1,?2,1,1,?3,?4)")?
@@ -524,6 +548,14 @@ impl Storage {
                 tx.prepare_cached("INSERT INTO space_positions VALUES(?1,?2,?3,?4,?5)")?
                     .execute(params![ship, new_system, x, y, z])?;
             }
+            if matches!(request.movement, SpaceMove::Dock { .. })
+                && before.ship_type_id == super::docked_capsule::CAPSULE_TYPE
+            {
+                super::docked_capsule::replace_rookie_ship(
+                    &tx, character, ship, to, id(request.now_filetime)?,
+                )?;
+            }
+            cost.mark(4);
             let current_data: i64 = tx
                 .prepare_cached("SELECT data_revision FROM character_runtime WHERE character_id=?1")?
                 .query_row([character], |r| r.get(0))?;
@@ -573,12 +605,18 @@ impl Storage {
             }
             tx.prepare_cached("DELETE FROM space_transition_permits WHERE character_id=?1")?
                 .execute([character])?;
+            cost.mark(5);
             let profile = characters::snapshot_in_transaction(&tx, account, character)?;
+            cost.mark(6);
             let dogma_input = super::dogma::dogma_input_revision_in(&tx, account, character)?;
+            cost.mark(7);
             let mut prepared = prepare(&profile, wake)?;
             let fence = super::character_publication::fence_in_transaction(&tx, character, resources)?;
+            cost.mark(8);
             tx.commit()?;
             prepared.committed();
+            characters::remember_arrival(conn, &profile);
+            cost.mark(9);
             Ok((profile, fence.committed(), prepared, dogma_input))
         })?;
         Ok(RelocationExecution {
@@ -730,7 +768,7 @@ pub(crate) mod tests {
         }
     }
     const UNDOCK_POINT: [f64; 3] = [1.0e10, -2.5e9, 3.0e8];
-    fn request(profile: &CharacterStateSnapshot, movement: SpaceMove) -> SpaceTransitionRequest {
+    pub(crate) fn request(profile: &CharacterStateSnapshot, movement: SpaceMove) -> SpaceTransitionRequest {
         SpaceTransitionRequest {
             account_id: profile.account_id,
             character_id: profile.character_id,
@@ -780,6 +818,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn receipt_keys_preserve_every_bit_and_the_original_sort_order() {
+        let key = |id: u128| travel_key("jump", id.to_be_bytes());
+        let mut previous = key(0);
+        assert!(previous.starts_with("jump_"));
+        for bit in 0..128 {
+            let value = 1u128 << bit;
+            let next = key(value);
+            assert_eq!(next.len(), 27);
+            assert!(previous < next);
+            assert!(key(value - 1) < next);
+            previous = next;
+        }
+        assert!(previous < key(u128::MAX));
+        for i in 1..64 {
+            assert!(key(i-1) < key(i));
+        }
+    }
+
+    #[test]
     fn undock_and_dock_move_the_active_ship_and_keep_a_valid_context() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = fixture(&dir.path().join("space.sqlite"))?;
@@ -826,6 +883,131 @@ pub(crate) mod tests {
         assert_eq!(ship_place(&db, made.ship_item_id)?, (6, i64::from(FLAG_HANGAR)));
         assert_eq!(db.space_position(made.ship_item_id)?, None);
         assert_eq!(db.character_state_snapshot(1, character)?, back);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_space_snapshot_after_a_wallet_payment_does_not_move_the_ship() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = fixture(&dir.path().join("space-payment.sqlite"))?;
+        db.call(|conn| {
+            let tx = conn.transaction()?;
+            crate::character_services::initialize_account(&tx, 1)?;
+            crate::character_services::initialize_account(&tx, 2)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        let pilot = db.create_character_transaction(command(1, "Arriving Pilot", 1))?;
+        let payer = db.create_character_transaction(command(2, "Paying Pilot", 2))?;
+        static_map(&db)?;
+        let docked = db.character_state_snapshot(1, pilot.character_id)?;
+        let space = commit(&db, &docked, undock(6), 1)?;
+        let dock = SpaceMove::Dock { station: 6 };
+        let pending = request(&space, dock);
+        let rules = Arc::clone(skill_manifest().rules());
+        let RelocationPreview::Ready { profile, .. } =
+            db.preview_space_transition(pending, Arc::clone(&rules))?
+        else {
+            panic!("expected an idle pilot")
+        };
+        db.personal_isk_transfer(
+            crate::wallet_ledger::PersonalTransferRequest {
+                account_id: 2,
+                character_id: payer.character_id,
+                context_revision: 1,
+                recipient_id: pilot.character_id,
+                amount_minor: 100,
+                occurred_filetime: 200,
+            },
+            "Payment during docking".into(),
+            |_| Ok(()),
+        )?;
+        let paid = db.character_state_snapshot(1, pilot.character_id)?;
+        assert_eq!(paid.wallet_balance, profile.wallet_balance + 100);
+        assert!(paid.data_revision > profile.data_revision);
+        assert_eq!(paid.context_revision, profile.context_revision);
+        let refused = db.commit_space_transition::<Publication, _>(
+            pending,
+            profile,
+            [2; 16],
+            None,
+            |_, _| panic!("stale move reached publication"),
+        );
+        assert!(matches!(
+            refused,
+            Err(Error::Conflict("space transition snapshot changed"))
+        ));
+        assert_eq!(db.character_state_snapshot(1, pilot.character_id)?, paid);
+        assert_eq!(
+            ship_place(&db, pilot.ship_item_id)?,
+            (7, i64::from(FLAG_IN_SPACE))
+        );
+        assert_eq!(
+            db.space_position(pilot.ship_item_id)?,
+            Some(SpacePosition {
+                solar_system_id: 7,
+                position: UNDOCK_POINT
+            })
+        );
+        db.read(|conn| {
+            let changed = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM space_transition_permits)
+                    OR EXISTS(SELECT 1 FROM space_transition_receipts WHERE new_station IS NOT NULL)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
+            assert!(!changed);
+            Ok(())
+        })?;
+
+        // Only a new request with the current preview may dock. Reusing the
+        // operation ID also checks that the failed attempt took no receipt.
+        let RelocationPreview::Ready { profile, .. } =
+            db.preview_space_transition(request(&paid, dock), rules)?
+        else {
+            panic!("expected a fresh preview")
+        };
+        let arrived = commit(&db, &profile, dock, 2)?;
+        assert_eq!(arrived.station_id, Some(6));
+        assert_eq!(arrived.context_revision, paid.context_revision + 1);
+        assert_eq!(arrived.wallet_balance, paid.wallet_balance);
+        Ok(())
+    }
+
+    #[test]
+    fn a_jump_fences_late_samples_even_on_return_to_the_departure_system() -> Result<()> {
+        use crate::combat_checkpoint::Checkpoint;
+        let dir = tempfile::tempdir()?;
+        let db = fixture(&dir.path().join("handoff.sqlite"))?;
+        let pilot = db.create_character_transaction(command(1, "Passing Pilot", 1))?;
+        static_map(&db)?;
+        let docked = db.character_state_snapshot(1, pilot.character_id)?;
+        let here = commit(&db, &docked, undock(6), 1)?;
+        let position = [10., 15., 20.];
+        let mut sample = Checkpoint {
+            ship: here.ship_item_id, character: pilot.character_id, context: here.context_revision,
+            system: 7, at: 90, sequence: 5, position, state: None, aggression: vec![],
+        };
+        db.save_combat_checkpoints(vec![sample.clone()])?;
+        let out = SpaceMove::Jump { from_gate: 50000001, to_gate: 50000002, system: 11, position };
+        let cross = |s| db.commit_space_transition(
+            request(&here, out), here.clone(), [2; 16], Some(s), |_, _| Ok(Publication(false)),
+        );
+        assert!(matches!(cross(sample.clone()), Err(Error::Conflict(_))));
+        sample.sequence = 6;
+        let there = cross(sample.clone())?.profile;
+        let back = SpaceMove::Jump { from_gate: 50000002, to_gate: 50000001, system: 7, position };
+        let returned = commit(&db, &there, back, 3)?;
+        sample.at = 101;
+        sample.position[0] = -50.;
+        db.save_combat_checkpoints(vec![sample.clone()])?;
+        let read = || db.call(|c| Ok(c.query_row(
+            "SELECT x,sequence FROM space_positions p JOIN space_combat_checkpoints s ON s.ship_id=p.item_id",
+            [], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, u64>(1)?)))?));
+        assert_eq!(read()?, (10., 5));
+        sample.context = returned.context_revision;
+        db.save_combat_checkpoints(vec![sample])?;
+        assert_eq!(read()?, (-50., 6));
         Ok(())
     }
 

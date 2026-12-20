@@ -9,6 +9,7 @@ The original client, a modern Rust server, and a persistent universe that is you
 
 <br>
 
+<a href="https://github.com/JohnElysian/Crucysian-emu/archive/refs/heads/main.zip"><b>Download for Windows x64</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#what-works"><b>What works</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#get-started"><b>Get started</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#under-the-hood"><b>Under the hood</b></a>
@@ -20,9 +21,17 @@ The original client, a modern Rust server, and a persistent universe that is you
 <a id="what-works"></a>
 <h3 align="center">What already works</h3>
 
-<img src=".github/works.svg" width="100%" alt="In the original client: login and creation (encrypted login, characters with portraits, Captain's Quarters); station life (ships, skills, the market, chat, mail, corporations, contracts); warp and jump (undock, warp, gate jumps and docking, with pilots in view); fit and fight (lasers and missiles, pirates, CONCORD, mining and wrecks). Needs further testing: life in space (loot, salvage, wars, killmails, heat, police and customs). Planned: drones, fleets, missions, industry, exploration and sovereignty.">
+<img src=".github/works.svg" width="100%" alt="In the original client: login and creation (encrypted login, characters with portraits, Captain's Quarters); station life (ships, skills, agent missions, the market, chat, mail, corporations and contracts); warp and jump (undock, warp, gate jumps and docking, with pilots in view); fit and fight (lasers and missiles, pirates, CONCORD, mining and wrecks). Needs further testing: personal manufacturing, life in space (loot, salvage, wars, killmails, heat, police and customs). Planned features include drones, fleets, research, exploration and sovereignty.">
 
-<p align="center"><sub>Station life, flight, fighting and mining have all been played in the original client. Life in space is built and covered by tests, and needs further testing.</sub></p>
+<h3 align="center">20 December 2026 · A busier New Eden</h3>
+
+<p align="center">
+Take a <b>Security</b> mission, haul cargo for a <b>Distribution</b> agent or build ships for the market.<br>
+Enable <a href="tools/PlayerBots/README.md"><b>Player Bots</b></a> in Setup to meet pilots who mine, trade, run missions and form corporations.<br>
+Open <code>PlayerBots.bat</code> on the host to follow a pilot, watch market activity or recall the population.
+</p>
+
+<p align="center"><sub>Security and Distribution missions have been played in the original client. Some encounters and payouts are reconstructed. Personal manufacturing and pooled shipyard funding still need wider playtesting.</sub></p>
 
 <br>
 
@@ -44,10 +53,21 @@ Setup generates a new 2,048-bit server key. Leave older keys and prepared client
 | `Setup.bat` | Sets up everything on a new PC: checks it, finds or downloads your client, and creates your universe |
 | `Start.bat` | Runs the server, and creates the universe on its first start |
 | `Play.bat` | Opens a client connected to your server |
+| `PlayerBots.bat` | Opens the host’s [pilot map, market activity and controls](tools/PlayerBots/README.md) |
 | `Client Logs.bat` | Shows what the client is saying, live |
 | `Tools.bat` | Opens the developer tools |
 
 </div>
+
+<p align="center">
+<b>Want company in space?</b> After <b>Your universe</b>, turn on <b>Player Bots</b> to see the recommended total for this PC.<br>
+The pilots use ordinary accounts and can attack human players by default. Choose <b>Change defaults</b> to adjust combat, trading and other activities.<br>
+Paid AI starts off. See the <a href="tools/PlayerBots/README.md">Player Bots guide</a> for the economy, capacity and owner controls.
+</p>
+
+<p align="center">
+<b>Build your first batch.</b> Follow the <a href="tools/PlayerBots/README.md#build-your-first-batch">station manufacturing guide</a> to turn ore into ammunition. You can do this with Player Bots switched off.
+</p>
 
 <p align="center">
 <b>Playing with others at home?</b> Turn on <b>LAN</b> in Setup, then copy the new <code>ClientSETUP</code> folder to each joining PC<br>
@@ -79,11 +99,12 @@ and open <code>ClientSETUP.bat</code> there. It finds your server, gets a client
 | `lan` | Finding the server from other PCs at home, and letting only those in |
 | `server` | Services, solar systems and the network |
 | `tools` | The developer tools backend |
+| `pilots` | Ordinary headless players, market decisions and the local owner console feed |
 
 Database work never runs inside a solar system's tick, every queue is bounded, and
 names, chat, mail and search work in every script.
 
-The server, the tools and Client Logs ship ready-made in `bin`, built from this
+The server, Player Bots, the tools and Client Logs ship ready-made in `bin`, built from this
 source. To build the server and tools yourself, set `CRUCYSIAN_FROM_SOURCE=1` before
 you open `Setup.bat` and `Start.bat`: Setup then gets the Rust toolchain and builds
 them. Your universe is made from your own client by `bin/crucysian-builder.exe`, and
@@ -95,8 +116,8 @@ other PCs at home join through `bin/crucysian-client.exe`; both ship ready-made.
 <summary><b>Configuration</b></summary>
 <br>
 
-Every setting lives in [`config/default.toml`](config/default.toml), explained in plain
-comments. Put changes for one machine in `config/local.toml`, which git ignores. The
+Server defaults live in [`config/default.toml`](config/default.toml), explained in plain
+comments. Setup saves its separate Player Bots choices in `config/pilots.json`. Put changes for one machine in `config/local.toml`, which git ignores. The
 server listens on `127.0.0.1:26000`, and other PCs can reach it only over LAN, when you
 turn that on.
 
@@ -118,7 +139,7 @@ and what you do with it is your own responsibility. <a href="LICENSE">The licenc
 
 <p align="center"><sub>
 EVE Online and everything related to it are trademarks of CCP hf. Crucysian is an independent fan project:
-CCP does not make, support or endorse it, and it includes no CCP client files or data.
+CCP does not make, support or endorse it. Setup includes compatibility tables and requires a separate copy of the game client.
 Login uses Unicode casing tables derived from CPython 2.7.1, under the <a href="LICENSES/CPython-2.7.1-LICENSE.txt">PSF licence</a>.
 The programs are built with open-source <a href="LICENSES/Rust-crates.txt">Rust crates</a>, each under its own licence.
 The banner is set in Geist and Instrument Serif, under the SIL Open Font License (<a href="LICENSES/Geist-OFL.txt">Geist</a>, <a href="LICENSES/InstrumentSerif-OFL.txt">Instrument Serif</a>).

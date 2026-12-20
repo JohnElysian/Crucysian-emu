@@ -376,12 +376,10 @@ impl DogmaService {
                     charges: specs,
                     passive_effects: world.passive_effects(),
                 })?;
-                let snapshot = db.docked_dogma_snapshot(
-                    request,
-                    expected.context_revision,
-                    Arc::clone(&deps.skill_rules),
-                    max,
-                )?;
+                let initialized =
+                    db.selection_dogma_snapshot(request, Arc::clone(&deps.skill_rules), max)?;
+                let snapshot = initialized.snapshot;
+                let charges = initialized.charges.context("missing initialized ship charges")?;
                 ensure!(
                     same_inventory_context(&expected, &snapshot.profile),
                     "prospective dogma context changed"
@@ -389,11 +387,6 @@ impl DogmaService {
                 let world = deps.worlds.embarked(&snapshot, catalogs())?;
                 let specs =
                     prepare_rookie_charge_specs(&snapshot, &deps.catalogs.dogma, &deps.catalogs.metadata, &world)?;
-                let charges = db.dogma_charge_snapshot(
-                    expected.account_id,
-                    expected.character_id,
-                    expected.context_revision,
-                )?;
                 verify_charge_snapshot(&snapshot, &charges, &specs, &world.passive_effects())?;
                 Ok(PreparedDockedDogma {
                     snapshot,
@@ -514,24 +507,20 @@ fn prepare_current(
         timer.finish();
         return Ok(kept);
     }
-    let snapshot =
-        storage.current_docked_dogma_snapshot(request, Arc::clone(&d.skill_rules), max_items)?;
-    timer.mark("snapshot");
-    let prepared = prepared_from(storage, d, request, snapshot)?;
+    let (snapshot, charges) =
+        storage.current_dogma_with_charges(request, Arc::clone(&d.skill_rules), max_items)?;
+    timer.mark("snapshot and charges");
+    let prepared = prepared_from(d, snapshot, charges)?;
     timer.finish();
     Ok(prepared)
 }
 /// The prepared state of a snapshot just read: its world (cached when its inputs
 /// match), its charges, checked against each other, and kept.
 fn prepared_from(
-    storage: &Storage,
     d: &DogmaDependencies,
-    request: SkillRequest,
     snapshot: DockedDogmaSnapshot,
+    charges: ChargeSnapshot,
 ) -> Result<Arc<PreparedDockedDogma>> {
-    let expected = request
-        .expected_context_revision
-        .context("selected dogma context required")?;
     let catalogs = DogmaCatalogs {
         baseline: &d.baseline,
         types: &d.catalogs.types,
@@ -543,8 +532,6 @@ fn prepared_from(
     };
     let world = d.worlds.embarked(&snapshot, catalogs)?;
     let specs = prepare_rookie_charge_specs(&snapshot, &d.catalogs.dogma, &d.catalogs.metadata, &world)?;
-    let charges =
-        storage.dogma_charge_snapshot(request.account_id, request.character_id, expected)?;
     verify_charge_snapshot(&snapshot, &charges, &specs, &world.passive_effects())?;
     let prepared = Arc::new(PreparedDockedDogma {
         snapshot,
@@ -553,6 +540,29 @@ fn prepared_from(
     });
     d.kept.keep(&prepared);
     Ok(prepared)
+}
+
+/// Only GetAllInfo and ItemGetInfo may ask dispatch to repeat this read.
+/// Neither has settled training, published a binding or committed a change.
+fn reserve_projected_read(
+    storage: &Storage,
+    selected: &CharacterStateSnapshot,
+    projected: &CharacterStateSnapshot,
+) -> Result<crucysian_storage::CharacterPublicationGuard> {
+    let (current, guard) =
+        storage.reserve_character_publication(selected.account_id, selected.character_id)?;
+    ensure!(
+        same_inventory_context(selected, projected) && same_inventory_context(selected, &current),
+        "selected dogma context changed before publication"
+    );
+    if current.data_revision > projected.data_revision {
+        return Err(crucysian_storage::Error::PublicationBusy.into());
+    }
+    ensure!(
+        current.data_revision == projected.data_revision,
+        "dogma data revision regressed before publication"
+    );
+    Ok(guard)
 }
 
 fn tuple(g: &Graph, node: NodeId) -> Result<&[NodeId]> {
@@ -811,7 +821,7 @@ impl DogmaService {
             at_sim_time: self.deps.clock.now()?,
             expected_context_revision: Some(profile.context_revision),
         };
-        let snapshot = self.storage.current_docked_dogma_snapshot(
+        let (snapshot, charges) = self.storage.current_dogma_with_charges(
             request,
             Arc::clone(&self.deps.skill_rules),
             self.max_items,
@@ -821,7 +831,7 @@ impl DogmaService {
         }).collect::<Vec<_>>();
         let world = if damage.is_empty() { world } else { Arc::new(world.with_instance_values(&damage)?) };
         self.deps.worlds.adopt(&snapshot, world);
-        prepared_from(&self.storage, &self.deps, request, snapshot)
+        prepared_from(&self.deps, snapshot, charges)
     }
     fn binding(&self, session: &LoginSession, g: &Graph, node: NodeId) -> Result<DogmaBinding> {
         let binding = DogmaBinding::from_session(session)?;
@@ -892,13 +902,7 @@ impl DogmaService {
                     timer.mark("size check");
                     Some(encoded)
                 } else { None };
-                let (current, guard) = storage
-                    .reserve_character_publication(expected.account_id, expected.character_id)?;
-                ensure!(
-                    same_inventory_context(&expected, &current)
-                        && current.data_revision == prepared.snapshot.profile.data_revision,
-                    "dogma snapshot changed before publication"
-                );
+                let guard = reserve_projected_read(&storage, &expected, &prepared.snapshot.profile)?;
                 timer.mark("publication");
                 timer.finish();
                 Ok((Arc::new(graph), encoded, guard))
@@ -971,13 +975,7 @@ impl DogmaService {
                     deps.clock.now()?,
                     deps.wire_limits,
                 )?;
-                let (current, guard) =
-                    db.reserve_character_publication(request.account_id, request.character_id)?;
-                ensure!(
-                    same_inventory_context(&selected, &current)
-                        && current.data_revision == prepared.snapshot.profile.data_revision,
-                    "dogma item changed before publication"
-                );
+                let guard = reserve_projected_read(&db, &selected, &prepared.snapshot.profile)?;
                 Ok((Arc::new(graph), guard))
             })?
             .await??;
@@ -1353,5 +1351,82 @@ impl ServiceHandler for DogmaService {
                 _ => bail!("unsupported dogma service method"),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::character_service::tests::{command, fixture};
+    use crucysian_storage::{Error, wallet_ledger::PersonalTransferRequest};
+
+    #[test]
+    fn dogma_read_after_a_concurrent_payment_requires_a_fresh_projection() -> Result<()> {
+        let f = fixture()?;
+        let db = &f.storage;
+        let peer = db.lookup_or_create_development_account("peer".into())?;
+        let payer = db.create_character_transaction(command(
+            peer.id,
+            "Paying Pilot",
+            Arc::clone(&f.manifest),
+        ))?;
+        let selected = db.character_state_snapshot(f.account, f.character)?;
+        let read = |at: u32| {
+            db.current_docked_dogma_snapshot(
+                SkillRequest {
+                    account_id: f.account,
+                    character_id: f.character,
+                    expected_context_revision: Some(selected.context_revision),
+                    now_filetime: at.into(),
+                    at_sim_time: at.into(),
+                },
+                Arc::clone(&f.rules),
+                64,
+            )
+        };
+        let stale = read(100)?.profile;
+        db.personal_isk_transfer(
+            PersonalTransferRequest {
+                account_id: peer.id,
+                character_id: payer.character_id,
+                context_revision: 1,
+                recipient_id: f.character,
+                amount_minor: 100,
+                occurred_filetime: 200,
+            },
+            "Payment during dogma read".into(),
+            |_| Ok(()),
+        )?;
+        let refused = reserve_projected_read(db, &selected, &stale)
+            .err()
+            .expect("stale read");
+        assert!(
+            matches!(
+                refused.downcast_ref::<Error>(),
+                Some(Error::PublicationBusy)
+            ),
+            "{refused:#}"
+        );
+        let fresh = read(300)?.profile;
+        assert_eq!(fresh.wallet_balance, stale.wallet_balance + 100);
+        assert!(fresh.data_revision > stale.data_revision);
+        let guard = reserve_projected_read(db, &selected, &fresh)?;
+        assert!(matches!(db.shutdown(), Err(Error::Conflict(_))));
+        drop(guard);
+        let mut moved = selected.clone();
+        moved.context_revision += 1;
+        let mut future = fresh.clone();
+        future.data_revision += 1;
+        for (binding, projection) in [(&moved, &moved), (&selected, &moved), (&selected, &future)] {
+            let rejected = reserve_projected_read(db, binding, projection)
+                .err()
+                .expect("invalid read");
+            assert!(!matches!(
+                rejected.downcast_ref::<Error>(),
+                Some(Error::PublicationBusy)
+            ));
+        }
+        db.shutdown()?;
+        Ok(())
     }
 }

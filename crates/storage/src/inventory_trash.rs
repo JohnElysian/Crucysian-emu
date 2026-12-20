@@ -121,10 +121,91 @@ impl From<rusqlite::Error> for TrashError {
 }
 pub type TrashResult<T> = std::result::Result<T, TrashError>;
 
-/// A rebuildable lookup index for the context transition's pending-trash check.
-/// Existing schema-38 databases get it at writable startup as well.
-pub(crate) fn ensure_pending_index(conn: &rusqlite::Connection) -> crate::Result<()> {
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS inventory_trash_pending_by_character ON inventory_trash_operations(character_id,server_nonce,chunk_count)")?;
+/// Only unfinished operations block travel. The immutable journal grows with
+/// every consumed stack, so keep its open set in the same transaction. Chunk
+/// order is enforced by trash_chunk_sequence. Rebuild once for existing worlds
+/// or if either trigger is missing. No assumptions about nonce or commit order.
+pub(crate) fn ensure_pending_index(tx: &Transaction<'_>) -> crate::Result<()> {
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS skill_events_pending
+            ON skill_events(character_id,event_id) WHERE delivered=0;",
+    )?;
+    let installed: bool = tx.query_row(
+        "SELECT count(*)=3 FROM sqlite_schema WHERE
+          (type='table' AND name='inventory_trash_pending') OR
+          (type='trigger' AND name IN ('trash_pending_start','trash_pending_finish'))",
+        [], |r| r.get(0),
+    )?;
+    if !installed {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS inventory_trash_pending(
+                character_id INTEGER NOT NULL,
+                server_nonce BLOB NOT NULL REFERENCES inventory_trash_operations(server_nonce),
+                PRIMARY KEY(character_id,server_nonce)
+             ) WITHOUT ROWID;
+             DELETE FROM inventory_trash_pending;
+             INSERT INTO inventory_trash_pending(character_id,server_nonce)
+                SELECT p.character_id,p.server_nonce FROM inventory_trash_operations p
+                WHERE (SELECT count(*) FROM inventory_trash_chunks c
+                       WHERE c.server_nonce=p.server_nonce)<p.chunk_count;
+             CREATE TRIGGER IF NOT EXISTS trash_pending_start AFTER INSERT ON inventory_trash_operations
+                BEGIN
+                  INSERT INTO inventory_trash_pending VALUES(NEW.character_id,NEW.server_nonce);
+                END;
+             CREATE TRIGGER IF NOT EXISTS trash_pending_finish AFTER INSERT ON inventory_trash_chunks
+                BEGIN
+                  DELETE FROM inventory_trash_pending
+                    WHERE character_id=(SELECT character_id FROM inventory_trash_operations
+                      WHERE server_nonce=NEW.server_nonce AND chunk_count=NEW.chunk_index+1)
+                      AND server_nonce=NEW.server_nonce;
+                END;
+             DROP INDEX IF EXISTS inventory_trash_pending_by_character;",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pending_index_survives_upgrade_partial_completion_and_rollback() -> crate::Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE skill_events(character_id,event_id,delivered);
+         CREATE TABLE inventory_trash_operations(server_nonce BLOB PRIMARY KEY,character_id,chunk_count);
+         CREATE TABLE inventory_trash_chunks(server_nonce BLOB,chunk_index INTEGER,PRIMARY KEY(server_nonce,chunk_index));
+         INSERT INTO inventory_trash_operations VALUES(x'01',100,1),(x'02',100,3),(x'03',101,1);
+         INSERT INTO inventory_trash_chunks VALUES(x'01',0),(x'02',0);",
+    )?;
+    let mut tx = db.transaction()?;
+    ensure_pending_index(&tx)?;
+    let count = |conn: &Connection, character: i64| {
+        conn.query_row("SELECT count(*) FROM inventory_trash_pending WHERE character_id=?1",
+            [character], |r| r.get::<_, i64>(0))
+    };
+    assert_eq!(count(&tx, 100)?, 1);
+    assert_eq!(count(&tx, 101)?, 1);
+    tx.execute("INSERT INTO inventory_trash_chunks VALUES(x'02',1)", [])?;
+    assert_eq!(count(&tx, 100)?, 1);
+    {
+        let save = tx.savepoint()?;
+        save.execute("INSERT INTO inventory_trash_chunks VALUES(x'02',2)", [])?;
+        assert_eq!(count(&save, 100)?, 0);
+    }
+    assert_eq!(count(&tx, 100)?, 1);
+    tx.execute_batch(
+        "INSERT INTO inventory_trash_chunks VALUES(x'02',2);
+         INSERT INTO inventory_trash_operations VALUES(x'04',100,1);",
+    )?;
+    assert_eq!(count(&tx, 100)?, 1);
+    tx.execute("INSERT INTO inventory_trash_chunks VALUES(x'04',0)", [])?;
+    ensure_pending_index(&tx)?;
+    assert_eq!(count(&tx, 100)?, 0);
+    assert_eq!(count(&tx, 101)?, 1);
+    tx.execute_batch("DROP TRIGGER trash_pending_finish;
+                      INSERT INTO inventory_trash_chunks VALUES(x'03',0);")?;
+    ensure_pending_index(&tx)?;
+    assert_eq!(count(&tx, 101)?, 0);
+    tx.commit()?;
     Ok(())
 }
 
@@ -332,14 +413,27 @@ pub(crate) fn retire_consumed_stack(
     item_id: u64,
     effective_filetime: u64,
 ) -> crate::Result<InventoryItem> {
+    retire_consumed_item(tx, profile, item_id, effective_filetime, false)
+}
+
+/// A delivery can require a unique, assembled mission item. Ordinary stack
+/// consumption retains the packaged-only check above.
+pub(crate) fn retire_consumed_item(
+    tx: &Transaction<'_>,
+    profile: &crate::CharacterStateSnapshot,
+    item_id: u64,
+    effective_filetime: u64,
+    singleton: bool,
+) -> crate::Result<InventoryItem> {
     let character = id(profile.character_id)?;
     let item = id(item_id)?;
     let row: Option<(i64, i64)> = tx
         .prepare_cached("SELECT i.type_id,i.quantity FROM items i JOIN item_metadata m ON m.item_id=i.id JOIN world_ids w ON w.id=i.id
-             WHERE i.id=?1 AND i.owner_id=?2 AND m.encoded_singleton=0 AND w.kind='item'
+             WHERE i.id=?1 AND i.owner_id=?2 AND m.encoded_singleton=?3 AND w.kind='item'
+             AND (?3=0 OR EXISTS(SELECT 1 FROM courier_parcels p WHERE p.item_id=i.id))
              AND NOT EXISTS(SELECT 1 FROM items child WHERE child.location_id=i.id)
              AND NOT EXISTS(SELECT 1 FROM skill_progress p WHERE p.item_id=i.id)
-             AND NOT EXISTS(SELECT 1 FROM inventory_item_tombstones t WHERE t.item_id=i.id)")?.query_row(params![item, character],
+             AND NOT EXISTS(SELECT 1 FROM inventory_item_tombstones t WHERE t.item_id=i.id)")?.query_row(params![item, character, singleton],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -380,7 +474,7 @@ pub(crate) fn retire_consumed_stack(
     {
         return Err(Error::Conflict("merged stack changed"));
     }
-    tx.prepare_cached("INSERT INTO item_metadata VALUES(?1,?2,0)")?.execute(params![item, TRASHED_FLAG],
+    tx.prepare_cached("INSERT INTO item_metadata VALUES(?1,?2,?3)")?.execute(params![item, TRASHED_FLAG, singleton],
     )?;
     tx.prepare_cached("INSERT INTO inventory_item_tombstones VALUES(?1,?2,0)")?.execute(params![item, nonce.as_slice()],
     )?;
@@ -395,7 +489,7 @@ pub(crate) fn retire_consumed_stack(
             quantity: quantity as u64,
         },
         flag_id: TRASHED_FLAG,
-        encoded_singleton: 0,
+        encoded_singleton: u64::from(singleton),
     })
 }
 

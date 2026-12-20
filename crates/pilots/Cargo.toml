@@ -1,0 +1,53 @@
+[package]
+name = "crucysian-pilots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base16ct.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hmac = "0.13"
+rsa.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
+des = { version = "0.9", features = ["zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemInformation",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_Networking_WinHttp",
+    "Win32_Storage_FileSystem",
+] }
+crucysian-domain = { path = "../domain" }
+crucysian-lan = { path = "../lan" }
+crucysian-protocol = { path = "../protocol" }
+crucysian-server = { path = "../server" }
+crucysian-simulation = { path = "../simulation" }
+crucysian-storage = { path = "../storage" }
+crucysian-tools = { path = "../tools" }
+
+[features]
+day-test = ["crucysian-domain/day-test", "crucysian-server/day-test"]
+
+[dev-dependencies]
+market-common = { path = "../../externalservices/market-server/crates/market-common" }
+tempfile = "3"
+
+[lints]
+workspace = true
