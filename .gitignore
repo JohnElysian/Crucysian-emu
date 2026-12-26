@@ -24,3 +24,7 @@
 *.dmp
 *.log
 __pycache__/
+
+# Linux: this PC's settings (linux/config.example.sh).
+/linux/config.sh
+/linux/config.sh.new
