@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="screenshots/overview.png?raw=true"><img src="screenshots/overview.png" width="100%" alt="PlayerBots star map with 1,628 pilots across 384 systems, fleet totals and price histories for minerals and ships"></a><br>
+  <a href="https://raw.githubusercontent.com/JohnElysian/Crucysian-emu/refs/heads/main/tools/PlayerBots/screenshots/overview.png"><img src="screenshots/overview.png" width="100%" alt="PlayerBots star map with 1,628 pilots across 384 systems, fleet totals and price histories for minerals and ships"></a><br>
   <sub>Windows dashboard · 1,628 pilots across 384 systems in a recorded run. Click any screenshot to enlarge.</sub>
 </p>
 
@@ -42,8 +42,8 @@
 Open `PlayerBots.bat` as the Windows user who ran Setup. Pilots keep working when you close it.
 
 <p align="center">
-  <a href="screenshots/miners.png?raw=true"><img src="screenshots/miners.png" width="49%" alt="Jobs and ISK filtered to 303 miners alongside buy and sell quantities for ore and minerals"></a>
-  <a href="screenshots/factory.png?raw=true"><img src="screenshots/factory.png" width="49%" alt="Fayvan Marrenell’s factory job for a Burst frigate, with 54% of the build time elapsed and the pilot’s mining history"></a><br>
+  <a href="https://raw.githubusercontent.com/JohnElysian/Crucysian-emu/refs/heads/main/tools/PlayerBots/screenshots/miners.png"><img src="screenshots/miners.png" width="49%" alt="Jobs and ISK filtered to 303 miners alongside buy and sell quantities for ore and minerals"></a>
+  <a href="https://raw.githubusercontent.com/JohnElysian/Crucysian-emu/refs/heads/main/tools/PlayerBots/screenshots/factory.png"><img src="screenshots/factory.png" width="49%" alt="Fayvan Marrenell’s factory job for a Burst frigate, with 54% of the build time elapsed and the pilot’s mining history"></a><br>
   <sub>The filter finds 303 miners. Fayvan mines Veldspar in a Burst while a factory in Resbroko builds another.</sub>
 </p>
 
@@ -138,7 +138,7 @@ Check the estimate and set **Daily limit (USD)** for all pilots combined. It res
 
 Open **Capacity** after everyone logs in. A measured result needs four stable minutes with at least two thirds of pilots active. Pausing or recalling restarts the check.
 
-[![Capacity and Simulation showing mining cycles, combat hits, zero missed deadlines and 10 ms server p99](screenshots/capacity.png)](screenshots/capacity.png?raw=true)
+[![Capacity and Simulation showing mining cycles, combat hits, zero missed deadlines and 10 ms server p99](screenshots/capacity.png)](https://raw.githubusercontent.com/JohnElysian/Crucysian-emu/refs/heads/main/tools/PlayerBots/screenshots/capacity.png)
 
 - **Latency p99** shows how quickly the server replied. In this reading, 99% of calls took 10 ms or less. The station queue measures the wait before sending a request.
 - **Simulation → Finish** tracks one update per system per second. A missed deadline means the next update was due before the last one finished. A system with 100 pilots contributes one system tick and 100 pilot ticks per update.
