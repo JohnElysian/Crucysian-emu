@@ -13,11 +13,16 @@
   <a href="#build-your-first-batch">Manufacturing</a>
 </p>
 
+<p align="center">
+  <a href="screenshots/overview.png?raw=true"><img src="screenshots/overview.png" width="100%" alt="PlayerBots star map with 1,628 pilots across 384 systems, fleet totals and price histories for minerals and ships"></a><br>
+  <sub>Windows dashboard · 1,628 pilots across 384 systems in a recorded run. Click any screenshot to enlarge.</sub>
+</p>
+
+## Start here
+
 > [!WARNING]
 > **Bots can attack you by default, even in high-security space.**
 > To keep bots from attacking people, open **Change defaults → Combat & Local** in Windows Setup and turn off **Attack human players**.
-
-## Start here
 
 | On the host | Windows | [Linux with Steam Proton](../../linux/README.md#what-you-need) |
 | :--- | :--- | :--- |
@@ -35,6 +40,12 @@
 ## Dashboard
 
 Open `PlayerBots.bat` as the Windows user who ran Setup. Pilots keep working when you close it.
+
+<p align="center">
+  <a href="screenshots/miners.png?raw=true"><img src="screenshots/miners.png" width="49%" alt="Jobs and ISK filtered to 303 miners alongside buy and sell quantities for ore and minerals"></a>
+  <a href="screenshots/factory.png?raw=true"><img src="screenshots/factory.png" width="49%" alt="Fayvan Marrenell’s factory job for a Burst frigate, with 54% of the build time elapsed and the pilot’s mining history"></a><br>
+  <sub>The filter finds 303 miners. Fayvan mines Veldspar in a Burst while a factory in Resbroko builds another.</sub>
+</p>
 
 | I want to… | Do this |
 | :--- | :--- |
@@ -127,9 +138,11 @@ Check the estimate and set **Daily limit (USD)** for all pilots combined. It res
 
 Open **Capacity** after everyone logs in. A measured result needs four stable minutes with at least two thirds of pilots active. Pausing or recalling restarts the check.
 
-- **Latency p99** of 150 ms means 99% of samples took 150 ms or less. The server line measures replies. The station line measures the wait before sending.
+[![Capacity and Simulation showing mining cycles, combat hits, zero missed deadlines and 10 ms server p99](screenshots/capacity.png)](screenshots/capacity.png?raw=true)
+
+- **Latency p99** shows how quickly the server replied. In this reading, 99% of calls took 10 ms or less. The station queue measures the wait before sending a request.
 - **Simulation → Finish** tracks one update per system per second. A missed deadline means the next update was due before the last one finished. A system with 100 pilots contributes one system tick and 100 pilot ticks per update.
-- **Simulation → Activity** counts mining cycles in green and damaging hits in purple. A purple peak of 127 means 127 hits across all players in about five seconds.
+- **Simulation → Activity** counts mining cycles in green and damaging hits in purple. The purple peak shows 173 hits across all players in about five seconds.
 - **Disk** shows Windows drive activity. **Writes** shows database traffic. Neither measures drive wear.
 
 For repeated station delays or missed deadlines, lower the population and compare under similar load.
