@@ -34,7 +34,7 @@ Enable <a href="tools/PlayerBots/README.md"><b>Player Bots</b></a> in Setup to m
 On Windows, open <code>PlayerBots.bat</code> to follow a pilot or recall the population. On Linux, use <code>linux/crucysian.sh bots</code> to read the latest pilot activity.
 </p>
 
-<p align="center"><sub>Security and Distribution missions have been played in the original client. Some encounters and payouts are reconstructed. Personal manufacturing and pooled shipyard funding still need wider playtesting.</sub></p>
+<p align="center"><sub>Security and Distribution missions have been played in the original client. Some encounters and payouts are reconstructed.</sub></p>
 
 <br>
 
