@@ -16,15 +16,18 @@ Linux with **Proton**, from Steam. These scripts do what `Setup.bat`, `Start.bat
 
 ## Set up (once)
 
+Open a terminal in the extracted folder (usually `Crucysian-emu-main`) or your
+Git checkout. You should see both `bin/` and `linux/`. Choose one setup command.
+
 ```bash
-cd Crucysian-emu
 linux/setup.sh --download                 # downloads the client (5 GB) into Client/
 # or, with a Crucible 360229 client you already have (the folder with bin/ExeFile.exe):
 linux/setup.sh --client "/path/to/EVE 360229/Client"
 ```
 
-Options: `--bots N` turns the player bots on (`0` lets Crucysian choose how many),
-`--no-gm` (the first account is not a game master), `--no-desktop` (no menu entries).
+Add `--bots N` to enable Player Bots, or `--bots 0` for automatic sizing.
+**Bots can attack human players by default.** Use `--no-gm` to give the first
+account ordinary player privileges and `--no-desktop` to skip menu entries.
 Setup checks the client file by file, makes your server's keys (`config/crypto/`,
 keep them private), builds the universe, seeds the market and adds **Crucysian**,
 **Crucysian: menu** and **Crucysian: stop** to your application menu.

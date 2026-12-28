@@ -5,15 +5,17 @@
 <br><br>
 
 **A server for the EVE Online Crucible client, build 360229.**<br>
-The original client, a modern Rust server, and a persistent universe that is yours alone.
+Host and play in your own persistent universe on <b>Windows x64</b> or <b>Linux with Steam Proton</b>.
 
 <br>
 
-<a href="https://github.com/JohnElysian/Crucysian-emu/archive/refs/heads/main.zip"><b>Download for Windows x64</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
-<a href="linux/README.md"><b>Linux</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
+<a href="https://github.com/JohnElysian/Crucysian-emu/archive/refs/heads/main.zip"><b>Download ZIP</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#what-works"><b>What works</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#get-started"><b>Get started</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
+<a href="linux/README.md"><b>Linux guide</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#under-the-hood"><b>Under the hood</b></a>
+
+Thank you, <a href="https://github.com/kroryan"><b>Krox (@kroryan)</b></a>, for <a href="https://github.com/JohnElysian/Crucysian-emu/pull/1">bringing Crucysian to Linux</a>, from setup and Player Bots to full-screen play.
 
 </div>
 
@@ -29,7 +31,7 @@ The original client, a modern Rust server, and a persistent universe that is you
 <p align="center">
 Take a <b>Security</b> mission, haul cargo for a <b>Distribution</b> agent or build ships for the market.<br>
 Enable <a href="tools/PlayerBots/README.md"><b>Player Bots</b></a> in Setup to meet pilots who mine, trade, run missions and form corporations.<br>
-Open <code>PlayerBots.bat</code> on the host to follow a pilot, watch market activity or recall the population.
+On Windows, open <code>PlayerBots.bat</code> to follow a pilot or recall the population. On Linux, use <code>linux/crucysian.sh bots</code> to read the latest pilot activity.
 </p>
 
 <p align="center"><sub>Security and Distribution missions have been played in the original client. Some encounters and payouts are reconstructed. Personal manufacturing and pooled shipyard funding still need wider playtesting.</sub></p>
@@ -39,22 +41,43 @@ Open <code>PlayerBots.bat</code> on the host to follow a pilot, watch market act
 <a id="get-started"></a>
 <h3 align="center">Three steps to the undock</h3>
 
-<img src=".github/journey.svg" width="100%" alt="Setup: open Setup.bat, it finds your client. Prepare: your server gets its own keys. Play: the universe wakes and you undock.">
-
 <p align="center">
-You need <b>Windows x64</b> and your own Crucible client, <b>build 360229</b>.<br>
-On <b>Linux</b>, Crucysian and the client run with Proton: see <a href="linux/README.md">linux/README.md</a>.<br>
-<b>Start with a fresh install on every PC.</b> Use an unmodified client and run <code>Setup.bat</code> in a new folder.<br>
-Setup generates a new 2,048-bit server key. Leave older keys and prepared clients in their original folders.
+<b>Windows and Linux use the same ZIP.</b> Extract it to a fresh folder on each PC.<br>
+Setup can download the Crucible client or use your unmodified copy of <b>build 360229</b>.<br>
+Leave older server keys and prepared clients in their original folders.
 </p>
 
 <div align="center">
 
-| Launcher | What it does |
+| Step | Windows x64 | Linux with Steam Proton |
+| :--- | :--- | :--- |
+| 1. Set up once | `Setup.bat` | `linux/setup.sh --download` |
+| 2. Start the server | `Start.bat` | `linux/crucysian.sh start` |
+| 3. Play | `Play.bat` | `linux/crucysian.sh play` |
+
+</div>
+
+<p align="center">
+<b>On Linux</b>, install Proton Experimental and Steam Linux Runtime 3.0 (sniper) in Steam first.<br>
+The download command also needs Python 3, curl, 7-Zip and about 20 GB of free space.<br>
+Run the commands from the extracted folder. See the <a href="linux/README.md"><b>Linux guide</b></a> to use an existing client or set up desktop shortcuts.
+</p>
+
+<p align="center">
+<b>Want Player Bots on Linux?</b> Add <code>--bots 0</code> to the setup command to let Crucysian choose the population.<br>
+Bots can attack human players by default. Close the server with <code>linux/crucysian.sh stop</code> before changing the <a href="linux/README.md#change-the-number-of-player-bots">bot count</a>.
+</p>
+
+<details>
+<summary><b>Windows launchers and settings</b></summary>
+<br>
+
+<img src=".github/journey.svg" width="100%" alt="Open Setup.bat to find the client, prepare the server and play.">
+
+<div align="center">
+
+| Windows launcher | What it does |
 | :--- | :--- |
-| `Setup.bat` | Sets up everything on a new PC: checks it, finds or downloads your client, and creates your universe |
-| `Start.bat` | Runs the server, and creates the universe on its first start |
-| `Play.bat` | Opens a client connected to your server |
 | `PlayerBots.bat` | Opens the host’s [pilot map, market activity and controls](tools/PlayerBots/README.md) |
 | `Client Logs.bat` | Shows what the client is saying, live |
 | `Tools.bat` | Opens the developer tools |
@@ -68,12 +91,14 @@ Paid AI starts off. See the <a href="tools/PlayerBots/README.md">Player Bots gui
 </p>
 
 <p align="center">
-<b>Build your first batch.</b> Follow the <a href="tools/PlayerBots/README.md#build-your-first-batch">station manufacturing guide</a> to turn ore into ammunition. You can do this with Player Bots switched off.
-</p>
-
-<p align="center">
 <b>Playing with others at home?</b> Turn on <b>LAN</b> in Setup, then copy the new <code>ClientSETUP</code> folder to each joining PC<br>
 and open <code>ClientSETUP.bat</code> there. It finds your server, gets a client and opens the game.
+</p>
+
+</details>
+
+<p align="center">
+<b>Build your first batch.</b> Follow the <a href="tools/PlayerBots/README.md#build-your-first-batch">station manufacturing guide</a> to turn ore into ammunition. You can do this with Player Bots switched off.
 </p>
 
 <p align="center"><sub>Setup keeps the client's encryption and signature checks switched on. Your server's keys live in <code>config/crypto</code>: keep them private, and keep them when you move the server.</sub></p>
