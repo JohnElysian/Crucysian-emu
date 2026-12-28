@@ -10,6 +10,7 @@ The original client, a modern Rust server, and a persistent universe that is you
 <br>
 
 <a href="https://github.com/JohnElysian/Crucysian-emu/archive/refs/heads/main.zip"><b>Download for Windows x64</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
+<a href="linux/README.md"><b>Linux</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#what-works"><b>What works</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#get-started"><b>Get started</b></a> &nbsp;&nbsp;·&nbsp;&nbsp;
 <a href="#under-the-hood"><b>Under the hood</b></a>
@@ -42,6 +43,7 @@ Open <code>PlayerBots.bat</code> on the host to follow a pilot, watch market act
 
 <p align="center">
 You need <b>Windows x64</b> and your own Crucible client, <b>build 360229</b>.<br>
+On <b>Linux</b>, Crucysian and the client run with Proton: see <a href="linux/README.md">linux/README.md</a>.<br>
 <b>Start with a fresh install on every PC.</b> Use an unmodified client and run <code>Setup.bat</code> in a new folder.<br>
 Setup generates a new 2,048-bit server key. Leave older keys and prepared clients in their original folders.
 </p>
